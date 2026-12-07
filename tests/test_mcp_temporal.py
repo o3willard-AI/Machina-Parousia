@@ -1,6 +1,7 @@
 """Tests for MCP temporal tools."""
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -457,3 +458,238 @@ class TestConflictAutoResolution:
         # Claude's events untouched
         claude_result = json.loads(handlers.dispatch("resolve_conflicts", {}, "claude"))
         assert len(claude_result["resolved"]) == 0
+
+
+# ── Finding A (slice 2): the consideration is bounded by the mode window ──
+#
+# Before this slice the hint counted EVERY confirmed future event with no
+# window, while the DSL renders only inside the active mode's window, so an
+# event outside every window (a far-future invite) produced a count with no
+# event behind it and no id to act on. These tests hold the two together: the
+# assertion is not just "the number looks right" but "the count equals the rows
+# the DSL actually renders", which is what makes the hint honest.
+#
+# Mutation checks (the production deletion that reddens each test):
+# * restore the unbounded count in tools.py (`get_events(status="confirmed")`,
+#   no window) → the far-future test fails in all three planned modes;
+# * hard-code one window in the count (e.g. always 30 days, or ignore `mode`)
+#   → `test_count_tracks_the_mode_window_...` fails (a +20d event would count in
+#   standard, whose DSL renders nothing);
+# * count with the old query's `limit=10` → the twelve-event test fails (10 vs
+#   the 12 rows the DSL renders);
+# * drop the `status == "confirmed"` predicate → the cancelled/completed test
+#   fails;
+# * make the count use a different predicate than the section (e.g. compare the
+#   ISO strings instead of parsed datetimes) → every `_check` assertion fails.
+
+
+def _planned_lines(dsl: str) -> list[str]:
+    """The `- ...` rows the DSL actually renders under #PLANNED_WINDOW."""
+    rows, inside = [], False
+    for line in dsl.splitlines():
+        if line.startswith("#"):
+            inside = line.startswith("#PLANNED_WINDOW")
+            continue
+        if inside and line.startswith("- "):
+            rows.append(line)
+    return rows
+
+
+class TestConsiderationWindow:
+    """The consideration's "upcoming" count equals what the mode renders."""
+
+    @pytest.fixture
+    def config(self):
+        return ParousiaConfig(domain="test.example.com")
+
+    @pytest.fixture
+    def db(self):
+        db = TemporalDB(db_path=":memory:")
+        db.connect()
+        db.create_tables()
+        yield db
+        db.close()
+
+    @pytest.fixture
+    def handlers(self, config, db):
+        return TemporalToolHandlers(config, db)
+
+    agent_id = "hermes"
+
+    def _context(self, handlers, mode=None):
+        args = {"mode": mode} if mode else {}
+        return json.loads(handlers.dispatch("get_temporal_context", args, self.agent_id))
+
+    def _derived(self, handlers, mode):
+        """(count reported, rows rendered) for one mode."""
+        data = self._context(handlers, mode)
+        match = re.search(
+            r"You have (\d+) upcoming event\(s\)", data.get("consideration", "")
+        )
+        return int(match.group(1)) if match else 0, _planned_lines(data["context"]), data
+
+    def _check(self, handlers, mode):
+        """The gate in one place: count == rendered rows, hence count <= them."""
+        count, rows, data = self._derived(handlers, mode)
+        assert count <= len(rows), (mode, count, rows, data["context"])
+        assert count == len(rows), (mode, count, rows, data["context"])
+        return count, rows
+
+    def _seed(self, db, days, hour=10, title=None, status=None):
+        start = (datetime.now(timezone.utc) + timedelta(days=days)).replace(
+            hour=hour, minute=0, second=0, microsecond=0
+        )
+        return db.insert_event({
+            "agent_id": self.agent_id,
+            "title": title or f"Event at +{days}d",
+            "start_time": start.isoformat(),
+            "end_time": (start + timedelta(minutes=30)).isoformat(),
+            **({"status": status} if status else {}),
+        })
+
+    def test_far_future_event_is_not_counted_in_any_mode(self, db, handlers):
+        """The reported bug: a confirmed event months out drove a count while
+        rendering in no section. It must now count in no mode."""
+        self._seed(db, 120, title="Far-future invite")
+
+        # Anti-vacuity: the event really is in the store, confirmed and in the
+        # future, so a 0 count is the window working, not an empty database.
+        stored = db.get_events(self.agent_id, limit=10)
+        assert [e["title"] for e in stored] == ["Far-future invite"]
+        assert stored[0]["status"] == "confirmed"
+
+        for mode in ("standard", "planning", "full", "retrospective"):
+            count, rows = self._check(handlers, mode)
+            assert count == 0, (mode, count)
+            assert rows == [], (mode, rows)
+        # ... and it renders nowhere either, which is why it must not be counted.
+        assert "#PLANNED_WINDOW" not in self._context(handlers, "full")["context"]
+
+    def test_count_tracks_the_mode_window_for_events_inside_it(self, db, handlers):
+        """One fixture, four windows: the count follows the active mode's own
+        future window rather than a fixed horizon."""
+        self._seed(db, 1, title="Tomorrow")
+        self._seed(db, 10, title="In ten days")
+        self._seed(db, 20, title="In twenty days")
+
+        count, rows = self._check(handlers, "standard")   # 3d window
+        assert count == 1 and [r for r in rows if "Tomorrow" in r], rows
+        count, rows = self._check(handlers, "planning")   # 14d window
+        assert count == 2, rows
+        count, rows = self._check(handlers, "full")       # 30d window
+        assert count == 3, rows
+        count, rows = self._check(handlers, "retrospective")  # past window only
+        assert count == 0 and rows == [], rows
+
+    def test_count_matches_the_dsl_beyond_the_old_ten_event_limit(self, db, handlers):
+        """The old count query capped at 10 events; the DSL renders up to 200 for
+        the same window, so a capped count would under-report what renders."""
+        for i in range(12):
+            start = datetime.now(timezone.utc) + timedelta(hours=2 + 4 * i)
+            db.insert_event({
+                "agent_id": self.agent_id,
+                "title": f"Slot {i}",
+                "start_time": start.isoformat(),
+                "end_time": (start + timedelta(minutes=30)).isoformat(),
+            })
+
+        count, rows = self._check(handlers, "standard")
+        assert count == 12, (count, rows)
+        assert len(rows) == 12, rows
+
+    def test_only_confirmed_events_are_counted(self, db, handlers):
+        """A cancelled or completed future event is rendered by no section, so it
+        must not be counted either."""
+        cancelled = self._seed(db, 1, hour=9, title="Cancelled one")
+        completed = self._seed(db, 1, hour=14, title="Already done")
+        db.update_event(cancelled, {"status": "cancelled"})
+        db.update_event(completed, {"status": "completed"})
+
+        stored = {e["title"]: e["status"] for e in db.get_events(self.agent_id, limit=10)}
+        assert stored == {"Cancelled one": "cancelled", "Already done": "completed"}
+
+        data = self._context(handlers, "standard")
+        assert "conflict" not in data.get("consideration", ""), data  # else-branch, not vacuous
+        count, rows = self._check(handlers, "standard")
+        assert count == 0 and rows == [], rows
+
+    def test_past_confirmed_event_is_not_counted_as_upcoming(self, db, handlers):
+        """The other half of the bound: "upcoming" must not absorb a PAST event
+        either. The past window lists only *completed* events, so a past
+        confirmed event renders in no section — counting it would recreate the
+        original defect in the opposite direction. The paired half proves the
+        window is live (mark it completed and it does render) while the count
+        still stays at 0.
+        """
+        self._seed(db, -1, title="Past event")
+
+        for mode in ("standard", "planning", "full", "retrospective"):
+            count, rows = self._check(handlers, mode)
+            assert count == 0 and rows == [], (mode, count, rows)
+
+        data = self._context(handlers, "full")
+        # Anti-vacuity: the row is in the store, confirmed, and really renders
+        # nowhere (no past section for a confirmed event).
+        assert db.get_events(self.agent_id, limit=10)[0]["status"] == "confirmed"
+        assert "#PAST_WINDOW" not in data["context"], data["context"]
+        assert "upcoming" not in data.get("consideration", "")
+
+        # Make it completed: the DSL now renders it, and it is still not
+        # "upcoming" — pending work and past work are different counts.
+        event_id = db.get_events(self.agent_id, limit=10)[0]["id"]
+        db.update_event(event_id, {"status": "completed"})
+        data = self._context(handlers, "full")
+        assert "#PAST_WINDOW" in data["context"], data["context"]
+        assert "Past event" in data["context"]
+        count, rows = self._check(handlers, "full")
+        assert count == 0 and rows == [], (count, rows)
+
+    def test_conflict_consideration_is_unchanged(self, db, handlers):
+        """Brief item 2: the conflict branch keeps priority and its wording."""
+        start = datetime.now(timezone.utc) + timedelta(days=2)
+        a = db.insert_event({
+            "agent_id": self.agent_id, "title": "A",
+            "start_time": start.isoformat(),
+            "end_time": (start + timedelta(hours=2)).isoformat(),
+        })
+        db.insert_event({
+            "agent_id": self.agent_id, "title": "B",
+            "start_time": (start + timedelta(hours=1)).isoformat(),
+            "end_time": (start + timedelta(hours=3)).isoformat(),
+        })
+
+        data = self._context(handlers, "standard")
+        assert data["conflicts"], data
+        assert data["consideration"] == (
+            f"You have {len(data['conflicts'])} scheduling conflict(s). Review before planning."
+        )
+
+        # Once the conflict is gone the windowed count takes over — and still
+        # equals what renders.
+        db.update_event(a, {"status": "cancelled"})
+        count, rows = self._check(handlers, "standard")
+        assert count == len(rows) == 1, rows
+
+    def test_serializer_count_agrees_with_its_own_dsl_in_every_mode(self, db):
+        """Single source of truth: for every configured mode the count equals the
+        rows `to_dsl` renders — the property the whole slice rests on."""
+        from parousia.temporal.serializer import MODE_CONFIGS, TemporalSerializer
+
+        self._seed(db, 2, title="Soon")
+        self._seed(db, 12, title="Mid")
+        self._seed(db, 25, title="Late")
+        self._seed(db, 400, title="Way out")
+        serializer = TemporalSerializer(db)
+
+        rendered_total = 0
+        for mode in MODE_CONFIGS:
+            rows = _planned_lines(serializer.to_dsl(self.agent_id, mode))
+            assert serializer.upcoming_count(self.agent_id, mode) == len(rows), mode
+            rendered_total += len(rows)
+        # Anti-vacuity: the fixture does render somewhere, so agreement is not
+        # four zeros agreeing with four empty sections.
+        assert rendered_total == 1 + 2 + 3, rendered_total
+        # An unknown mode falls back the same way the DSL does.
+        assert serializer.upcoming_count(self.agent_id, "bogus") == serializer.upcoming_count(
+            self.agent_id, "standard"
+        )

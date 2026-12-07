@@ -45,6 +45,12 @@ Returns the agent's calendar in a token-lean DSL format. Designed for LLM contex
 }
 ```
 
+**The `consideration` count is window-aware.** Its "upcoming" count covers only
+the confirmed events the active mode's window renders — the `#PLANNED_WINDOW`
+rows — so the number always matches what you can see and act on. A mode with no
+future part (`retrospective`) reports no upcoming count, and an event outside
+every window (a far-future invite, for example) is counted in no mode.
+
 **DSL format reference:**
 
 | Section | Format | Example |
