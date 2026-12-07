@@ -31,7 +31,7 @@ Returns the agent's calendar in a token-lean DSL format. Designed for LLM contex
 **Response — `standard` mode:**
 ```json
 {
-  "context": "#TIMEBOX\n!NOW: 2026-06-11 W24 Thu 14:30 | DOMAIN: GENERAL_CORP\n\n#PAST_WINDOW (1d)\n- 06-10 09:00|10:00 [id:e2] Standup *DONE\n- 06-10 14:00|15:00 [id:e1] Code review PR#47 *DONE\n\n#PLANNED_WINDOW (3d)\n- 06-11 15:00|16:00 [id:e3] Deploy Parousia v0.2.0\n- 06-11 16:00|17:00 [id:e5] Architecture review\n- 06-12 10:00|11:00 [id:e4] Sprint planning\n\n#JOURNAL\n- 06-09 [j1] *milestone* MR-Krabs pipeline hardening complete\n- 06-10 [j2] *decision* Use SES for outbound until port 25 approved",
+  "context": "!NOW: 2026-06-11 W24 Thu 14:30 | DOMAIN: GENERAL_CORP\n\n#PAST_WINDOW (1d)\n- 06-10 09:00|10:00 [id:e2] Standup *DONE\n- 06-10 14:00|15:00 [id:e1] Code review PR#47 *DONE\n\n#PLANNED_WINDOW (3d)\n- 06-11 15:00|16:00 [id:e3] Deploy Parousia v0.2.0\n- 06-11 16:00|17:00 [id:e5] Architecture review\n- 06-12 10:00|11:00 [id:e4] Sprint planning\n\n#JOURNAL\n- 06-09 [j1] *milestone* MR-Krabs pipeline hardening complete\n- 06-10 [j2] *decision* Use SES for outbound until port 25 approved",
   "mode": "standard",
   "event_count": 5,
   "conflicts": [

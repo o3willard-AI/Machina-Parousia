@@ -19,6 +19,7 @@ Send email from an agent identity.
 | `body` | ✅ | Plain-text email body |
 | `from_agent` | ❌ | Agent ID to send from (defaults to the **authenticated account**; an authenticated caller may only send as itself) |
 | `reply_to` | ❌ | Reply-To address |
+| `ics` | ❌ | iCalendar (RFC 5545) `VEVENT` payload. When set, the email is sent as a calendar invitation: `multipart/alternative` with a `text/calendar; method=REQUEST` part and an `application/ics` attachment. ORGANIZER/ATTENDEE are derived from the sender/recipient, never agent-supplied. |
 
 **Rate limits:** 20/hr per account (enforced — the account's `rate_limit_per_hour`, default 20; the config `per_agent_per_hour` 100 is only the fallback when no account row exists), 500/day domain-wide. Redis-backed token bucket.
 
@@ -139,7 +140,7 @@ Read a single message by its ID. Does **not** mark it read — reading is side-e
 }
 ```
 
-**Response:** the full stored message — `id, sender, recipient, subject, body_text, body_html, received_at, read, archived`.
+**Response:** the full stored message — `id, sender, recipient, subject, body_text, body_html, received_at, read, archived`. **Attachments are not retrievable** — `read_message` returns body text/HTML only; there is no attachment-fetch tool yet (tracked as FR-2).
 
 ---
 
