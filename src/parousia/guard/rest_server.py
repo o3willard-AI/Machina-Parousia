@@ -72,6 +72,46 @@ class IngestResponse(BaseModel):
     task_id: str
 
 
+def _ingest_calendar(raw_mime: str, agent_id: str) -> dict:
+    """Extract `text/calendar` and `.ics` parts from an inbound RFC 822 message
+    and ingest them into the temporal store.
+
+    Never raises — a calendar part that fails to parse must not block the
+    message itself. Returns {"event_ids": [...], "errors": [...]}.
+    """
+    result: dict = {"event_ids": [], "errors": []}
+    if not raw_mime:
+        return result
+    try:
+        import email
+        from email import policy as _email_policy
+
+        from parousia.temporal.db import TemporalDB
+        from parousia.temporal.ingest import TemporalIngest
+
+        msg = email.message_from_string(raw_mime, policy=_email_policy.default)
+        tdb = TemporalDB()
+        tdb.connect()
+        tdb.create_tables()
+        ti = TemporalIngest(tdb)
+        for part in msg.walk():
+            ctype = part.get_content_type()
+            disp = str(part.get("Content-Disposition", ""))
+            fname = ""
+            if "filename=" in disp:
+                fname = disp.split("filename=")[-1].strip('"').strip("'")
+            if ctype == "text/calendar" or fname.endswith(".ics"):
+                payload_bytes = part.get_payload(decode=True)
+                if payload_bytes:
+                    ics_text = payload_bytes.decode("utf-8", errors="replace")
+                    res = ti.parse_ics(ics_text, agent_id)
+                    result["event_ids"].extend(res.get("event_ids", []))
+                    result["errors"].extend(res.get("errors", []))
+    except Exception as e:  # noqa: BLE001 — ingest must stay resilient
+        result["errors"].append(str(e))
+    return result
+
+
 @app.get("/health")
 async def health():
     """Health check — returns server and Redis status."""
@@ -136,6 +176,21 @@ async def ingest(request: IngestRequest):
     
     # Store message in inbox
     message_id = _inbox_store.store_message(inbox_message)
+
+    # Inbound calendar invite → temporal events (the .ics ingest path).
+    # The pipe hands us the full RFC 822 in raw_mime; feed any text/calendar
+    # or .ics part to the temporal store. Failures are logged, never bounced.
+    cal = _ingest_calendar(request.raw_mime, request.agent_id)
+    if cal["event_ids"]:
+        logger.info(
+            "inbound calendar ingested",
+            extra={"agent_id": request.agent_id, "events": len(cal["event_ids"])},
+        )
+    if cal["errors"]:
+        logger.warning(
+            "inbound calendar ingest error",
+            extra={"agent_id": request.agent_id, "errors": cal["errors"]},
+        )
 
     logger.info(
         "ingest accepted",
