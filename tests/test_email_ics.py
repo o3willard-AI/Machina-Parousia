@@ -373,12 +373,23 @@ def test_to_ics_output_composes_into_a_valid_invite():
 # ── 4. Handler wiring: `ics` flows through _handle_send_email ─────────
 
 
-def _run_send_email(arguments, config, rate_limiter, redis_client, account=None, account_store=None):
-    """Helper: synchronously invoke the async _handle_send_email."""
+def _run_send_email(
+    arguments, config, rate_limiter, redis_client,
+    account=None, account_store=None, temporal_db=None,
+):
+    """Helper: synchronously invoke the async _handle_send_email.
+
+    `temporal_db` mirrors the server's wiring (mcp_server passes its own
+    connected TemporalDB); section 5 passes a real one so the sender-side
+    scheduling under test is exercised against a real store.
+    """
     from parousia.guard.mcp_server import _handle_send_email
 
     return asyncio.run(
-        _handle_send_email(arguments, config, rate_limiter, redis_client, account, account_store)
+        _handle_send_email(
+            arguments, config, rate_limiter, redis_client, account, account_store,
+            temporal_db=temporal_db,
+        )
     )
 
 
@@ -488,3 +499,356 @@ def test_rate_limiter_governs_ics_sends(mock_redis_client, tmp_path, monkeypatch
         assert data2["sent"] is True, data2
     finally:
         store.close()
+
+
+# ── 5. Sender-side scheduling (Finding A, slice 1) ────────────────────
+#
+# Slice 1: send_email(ics=...) must ALSO create the event on the SENDER's own
+# calendar and hand its id back, so an emailed invite stops being
+# fire-and-forget (before this, only the recipient's side ever got an event,
+# and the sender held nothing it could verify or cancel — the "stranded
+# invite" trap).
+#
+# These tests drive a REAL TemporalDB through the REAL ingest path and the
+# REAL cancel_event dispatch: mocking the store would prove nothing about the
+# invariant at stake ("the invite is in the sender's DB, confirmed, and
+# cancelable by the id we returned"). This is also the no-mock coverage that
+# conventional coverage misses — the branch that creates the event is the
+# whole slice, and a mocked db would still "cover" it while doing nothing.
+#
+# Mutation check — what production deletion reddens each test below:
+# * delete the `_schedule_sender_side_invite(...)` call in _handle_send_email
+#   → every test here fails (no event_id, empty DB);
+# * move the scheduling above the SMTP send → the send-failure test fails;
+# * create the event unconditionally instead of only when `ics` is set → the
+#   no-ics test fails;
+# * return the full `agent:e1` id instead of the short form → the id-shape
+#   assertion and the cancel round-trip fail;
+# * drop the UID-based reuse → the repeat-send test fails.
+
+
+def _sender_db(tmp_path):
+    """A real TemporalDB on a temp file — the store the server would use."""
+    from parousia.temporal.db import TemporalDB
+
+    db = TemporalDB(str(tmp_path / "temporal.db"))
+    db.connect()
+    db.create_tables()
+    return db
+
+
+def _cancel(handler_db, event_id, agent_id):
+    """Cancel through the real tool dispatch (the path an agent's cancel_event
+    call takes), not by poking the db directly."""
+    from parousia.temporal.tools import TemporalToolHandlers
+
+    handlers = TemporalToolHandlers(ParousiaConfig(domain="agents.test.com"), handler_db)
+    return json.loads(handlers.dispatch("cancel_event", {"event_id": event_id}, agent_id))
+
+
+def test_ics_invite_is_scheduled_on_the_senders_calendar_and_cancelable(
+    mock_rate_limiter, mock_redis_client, monkeypatch, tmp_path
+):
+    """The slice's headline claim, end to end: the id we return is a real
+    event in the sender's DB (confirmed, documented source marker) and is
+    exactly what cancel_event takes."""
+    from parousia.guard import mcp_server as mcp_mod
+
+    monkeypatch.setattr(mcp_mod, "_smtp_send", lambda **kw: "msg-id")
+    db = _sender_db(tmp_path)
+
+    data = json.loads(
+        _run_send_email(
+            {
+                "to": "human@example.com",
+                "subject": "Deploy window",
+                "body": "See invite.",
+                "ics": VALID_ICS,
+            },
+            ParousiaConfig(domain="agents.test.com"), mock_rate_limiter,
+            mock_redis_client, temporal_db=db,
+        )[0].text
+    )
+
+    assert data["sent"] is True
+    assert data["message_id"] == "msg-id"
+    # Returned in the same short form schedule_event returns and cancel_event
+    # accepts ('e1'), not the internal 'default:e1'.
+    assert data["event_id"] == "e1", data
+
+    events = db.get_events("default", limit=10)
+    assert len(events) == 1, events
+    assert events[0]["id"] == "default:e1"
+    assert events[0]["title"] == "Deploy window"
+    assert events[0]["status"] == "confirmed"
+    # The same documented marker an *ingested* invite carries
+    # (docs/capabilities/temporal.md: `source: ics_import`), because the
+    # sender-side copy reuses the inbound ingest rather than re-implementing
+    # iCalendar parsing.
+    assert events[0]["source"] == "ics_import"
+    assert json.loads(events[0]["metadata"])["uid"] == "evt-123@agents.test.com"
+
+    # The point of the slice: the sender can withdraw its own copy.
+    out = _cancel(db, data["event_id"], "default")
+    assert out["cancelled"] is True, out
+    assert out["title"] == "Deploy window"
+    assert json.loads(
+        _run_send_email(
+            {"to": "human@example.com", "subject": "Deploy window", "body": "See invite."},
+            ParousiaConfig(domain="agents.test.com"), mock_rate_limiter, mock_redis_client,
+            temporal_db=db,
+        )[0].text
+    )["sent"] is True  # (plain send still works with a db attached)
+    assert db.get_events("default", status="cancelled", limit=10)[0]["id"] == "default:e1"
+
+
+def test_send_email_without_ics_returns_no_event_id_and_touches_no_calendar(
+    mock_rate_limiter, mock_redis_client, monkeypatch, tmp_path
+):
+    """The plain-text path stays byte-for-byte what it was: no `event_id` key
+    at all (omitted, not null) and no event created."""
+    from parousia.guard import mcp_server as mcp_mod
+
+    monkeypatch.setattr(mcp_mod, "_smtp_send", lambda **kw: "msg-id")
+    db = _sender_db(tmp_path)
+
+    data = json.loads(
+        _run_send_email(
+            {"to": "human@example.com", "subject": "Deploy window", "body": "Plain."},
+            ParousiaConfig(domain="agents.test.com"), mock_rate_limiter,
+            mock_redis_client, temporal_db=db,
+        )[0].text
+    )
+
+    assert data["sent"] is True
+    assert "event_id" not in data, data
+    assert "event_warnings" not in data, data
+    assert db.get_events("default", limit=10) == []
+
+
+def test_failed_send_does_not_schedule_the_invite(
+    mock_rate_limiter, mock_redis_client, monkeypatch, tmp_path
+):
+    """Ordering: the event is written only AFTER a successful SMTP send, so a
+    returned event_id always means the invite actually went out. A failed send
+    must leave the calendar untouched (no phantom event for an email nobody
+    received)."""
+    from parousia.guard import mcp_server as mcp_mod
+
+    def boom(**kw):
+        raise RuntimeError("smtp down")
+
+    monkeypatch.setattr(mcp_mod, "_smtp_send", boom)
+    db = _sender_db(tmp_path)
+
+    data = json.loads(
+        _run_send_email(
+            {
+                "to": "human@example.com",
+                "subject": "Deploy window",
+                "body": "See invite.",
+                "ics": VALID_ICS,
+            },
+            ParousiaConfig(domain="agents.test.com"), mock_rate_limiter,
+            mock_redis_client, temporal_db=db,
+        )[0].text
+    )
+
+    assert data["sent"] is False
+    assert "event_id" not in data, data
+    assert db.get_events("default", limit=10) == []
+
+
+def test_authenticated_sender_schedules_under_its_own_agent_id(
+    mock_rate_limiter, mock_redis_client, monkeypatch, tmp_path
+):
+    """Scope claim: the event lands on the SENDER's agent_id — the
+    authenticated account — not the 'default' stdio sentinel."""
+    from parousia.auth.accounts import Account
+    from parousia.guard import mcp_server as mcp_mod
+
+    monkeypatch.setattr(mcp_mod, "_smtp_send", lambda **kw: "msg-id")
+    db = _sender_db(tmp_path)
+
+    acct = Account(
+        account_id="agent-x", api_key_hash="h", tier="free",
+        status="active", rate_limit_per_hour=100,
+    )
+    store = MagicMock()
+    store.get_account.return_value = acct
+
+    data = json.loads(
+        _run_send_email(
+            {
+                "to": "human@example.com",
+                "subject": "Deploy window",
+                "body": "See invite.",
+                "ics": VALID_ICS,
+            },
+            ParousiaConfig(domain="agents.test.com"), mock_rate_limiter,
+            mock_redis_client, account=acct, account_store=store, temporal_db=db,
+        )[0].text
+    )
+
+    assert data["event_id"] == "e1", data
+    assert [e["id"] for e in db.get_events("agent-x", limit=10)] == ["agent-x:e1"]
+    assert db.get_events("default", limit=10) == []
+    # And it is cancelable by the identity that owns it.
+    assert _cancel(db, data["event_id"], "agent-x")["cancelled"] is True
+
+
+def test_repeated_send_of_the_same_uid_reuses_the_scheduled_event(
+    mock_rate_limiter, mock_redis_client, monkeypatch, tmp_path
+):
+    """Reuse beats re-implementation: because the sender-side copy goes through
+    parse_ics, its UID idempotency comes along for free — re-sending the same
+    invite returns the same id and does not double-book the sender."""
+    from parousia.guard import mcp_server as mcp_mod
+
+    monkeypatch.setattr(mcp_mod, "_smtp_send", lambda **kw: "msg-id")
+    db = _sender_db(tmp_path)
+    config = ParousiaConfig(domain="agents.test.com")
+    args = {
+        "to": "human@example.com",
+        "subject": "Deploy window",
+        "body": "See invite.",
+        "ics": VALID_ICS,
+    }
+
+    first = json.loads(
+        _run_send_email(args, config, mock_rate_limiter, mock_redis_client, temporal_db=db)[0].text
+    )
+    second = json.loads(
+        _run_send_email(args, config, mock_rate_limiter, mock_redis_client, temporal_db=db)[0].text
+    )
+
+    assert first["sent"] is True and second["sent"] is True
+    assert first["event_id"] == second["event_id"] == "e1"
+    assert len(db.get_events("default", limit=10)) == 1
+
+
+def test_unparseable_ics_reports_no_event_id_instead_of_inventing_one(
+    mock_rate_limiter, mock_redis_client, monkeypatch, tmp_path
+):
+    """Fail-soft, never fabricated: the mail is already delivered, so an
+    unusable payload yields event_id=None plus a warning naming why — not an
+    exception and not an invented id."""
+    from parousia.guard import mcp_server as mcp_mod
+
+    monkeypatch.setattr(mcp_mod, "_smtp_send", lambda **kw: "msg-id")
+    db = _sender_db(tmp_path)
+
+    data = json.loads(
+        _run_send_email(
+            {
+                "to": "human@example.com",
+                "subject": "Deploy window",
+                "body": "See invite.",
+                "ics": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nSUMMARY:No times\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            },
+            ParousiaConfig(domain="agents.test.com"), mock_rate_limiter,
+            mock_redis_client, temporal_db=db,
+        )[0].text
+    )
+
+    assert data["sent"] is True
+    assert data["event_id"] is None, data
+    assert data["event_warnings"], data
+    assert db.get_events("default", limit=10) == []
+
+
+def test_send_email_with_ics_without_a_temporal_store_still_sends(
+    mock_rate_limiter, mock_redis_client, monkeypatch
+):
+    """Fail-soft on wiring too: a caller that passes no store (stdio tool call
+    outside the server wiring) still gets its email sent; the sender-side copy
+    is reported as unavailable rather than exploding."""
+    from parousia.guard import mcp_server as mcp_mod
+
+    monkeypatch.setattr(mcp_mod, "_smtp_send", lambda **kw: "msg-id")
+
+    data = json.loads(
+        _run_send_email(
+            {
+                "to": "human@example.com",
+                "subject": "Deploy window",
+                "body": "See invite.",
+                "ics": VALID_ICS,
+            },
+            ParousiaConfig(domain="agents.test.com"), mock_rate_limiter,
+            mock_redis_client, temporal_db=None,
+        )[0].text
+    )
+
+    assert data["sent"] is True
+    assert data["event_id"] is None
+    assert data["event_warnings"] == [
+        "invite not scheduled on the sender's calendar: temporal store unavailable"
+    ]
+
+
+def test_server_wiring_hands_its_own_temporal_store_to_send_email(
+    monkeypatch, tmp_path
+):
+    """The wiring that makes the slice real, driven through the REAL dispatch.
+
+    Every other test in this section passes `temporal_db=` explicitly, so a
+    dropped `temporal_db=temporal_db` at the send_email dispatch site in
+    `_build_server` — exactly the kind of one-token regression that silently
+    turns the feature back off in production — would leave them all green.
+    This test goes through the registered CallToolRequest handler over the
+    server's OWN TemporalDB instance instead.
+
+    Mutation check: delete `, temporal_db=temporal_db` from the send_email
+    dispatch in _build_server → this test fails; no other test in the suite does.
+    """
+    import fakeredis
+    import mcp.types as types
+
+    from parousia.guard import mcp_server as mcp_mod
+    from parousia.temporal.db import TemporalDB as RealTemporalDB
+
+    built = []
+
+    def factory(*a, **kw):
+        # The store _build_server creates, diverted to a temp file so the
+        # assertion is about the server's own instance.
+        db = RealTemporalDB(str(tmp_path / "server-temporal.db"))
+        built.append(db)
+        return db
+
+    monkeypatch.setattr(
+        mcp_mod, "load_config", lambda: ParousiaConfig(domain="agents.test.com")
+    )
+    monkeypatch.setattr(
+        "parousia.guard.mcp_server.redis_lib.Redis", lambda **kw: fakeredis.FakeRedis()
+    )
+    monkeypatch.setattr(mcp_mod, "TemporalDB", factory)
+    monkeypatch.setattr(mcp_mod, "MemoryRecorder", MagicMock)
+    monkeypatch.setattr(mcp_mod, "_smtp_send", lambda **kw: "msg-id")
+
+    server, _account_store = mcp_mod._build_server()
+    assert built, "the server never built a temporal store"
+
+    async def run():
+        handler = server.request_handlers[types.CallToolRequest]
+        result = await handler(
+            types.CallToolRequest(
+                params=types.CallToolRequestParams(
+                    name="send_email",
+                    arguments={
+                        "to": "human@example.com",
+                        "subject": "Deploy window",
+                        "body": "See invite.",
+                        "ics": VALID_ICS,
+                    },
+                )
+            )
+        )
+        return result.root.content[0].text
+
+    data = json.loads(asyncio.run(run()))
+
+    assert data["sent"] is True, data
+    assert data["event_id"] == "e1", data
+    assert [e["id"] for e in built[0].get_events("default", limit=10)] == ["default:e1"]

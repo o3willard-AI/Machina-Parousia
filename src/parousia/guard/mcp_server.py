@@ -40,6 +40,7 @@ from parousia.spatial.browser_pool import BrowserPoolManager
 from parousia.spatial.serializer import SpatialSerializer
 from parousia.spatial.tools import ALL_SPATIAL_SCHEMAS, SpatialToolHandlers
 from parousia.temporal.db import TemporalDB
+from parousia.temporal.ingest import TemporalIngest
 from parousia.temporal.tools import ALL_TEMPORAL_SCHEMAS, TemporalToolHandlers
 from parousia.totp.store import TOTPStore
 from parousia.totp.tools import ALL_TOTP_SCHEMAS, TotpHandlers
@@ -297,6 +298,11 @@ def _build_server() -> tuple[Server, AccountStore]:
                                 "ORGANIZER/ATTENDEE are derived from the "
                                 "sender identity and recipient — never from "
                                 "this payload."
+                                " The same VEVENT is also scheduled on "
+                                "the SENDER's own calendar and its event_id "
+                                "is returned alongside message_id (pass it to "
+                                "cancel_event to withdraw your own copy of the "
+                                "invite). Without `ics` there is no event_id."
                             ),
                         },
                     },
@@ -473,7 +479,7 @@ def _build_server() -> tuple[Server, AccountStore]:
             # account_store is the module-scoped singleton (passed via closure).
             # MP-7: AccountStore is the single registry — send_email validates
             # from_agent against it and has no other place to look.
-            result_content = await _handle_send_email(arguments, config, rate_limiter, redis_client, account, account_store)
+            result_content = await _handle_send_email(arguments, config, rate_limiter, redis_client, account, account_store, temporal_db=temporal_db)
             try:
                 memory_recorder.record_tool_call(
                     "send_email", arguments,
@@ -674,9 +680,63 @@ def _build_server() -> tuple[Server, AccountStore]:
     return server, account_store
 
 
+def _schedule_sender_side_invite(
+    ics: str, agent_id: str, temporal_db: TemporalDB | None
+) -> tuple[str | None, list[str]]:
+    """Schedule an emailed invite on the SENDER's own calendar.
+
+    Finding A (slice 1): before this, an `ics` invite existed only on the
+    recipient's side once their inbox ingested the calendar part — the
+    sender's calendar never held it and `send_email` handed back only a
+    `message_id`, so the invite was fire-and-forget: it could not be verified
+    or cancelled (the "stranded invite" trap).
+
+    Reuses the inbound path (`TemporalIngest.parse_ics`) against the sending
+    identity, so the sender-side copy is parsed by the same code, carries the
+    same documented `source: ics_import` marker an ingested invite carries, and
+    inherits its UID-based idempotency — re-sending the same UID resolves to
+    the event that already exists instead of creating a duplicate. No second
+    iCalendar implementation.
+
+    Returns ``(event_id, warnings)``, where ``event_id`` is in the same short
+    form `schedule_event` and `cancel_event` use (``"e1"``, not ``"agent:e1"``)
+    so the id returned here is exactly what the agent sees in its context and
+    can pass to `cancel_event`.
+
+    Fail-soft by design: the mail has already been delivered, so a parse or
+    storage problem is reported as a warning rather than turning a sent email
+    into an error. Nothing is invented either — a payload with no schedulable
+    VEVENT yields ``None`` and a warning, never a fabricated id.
+    """
+    if temporal_db is None:
+        return None, [
+            "invite not scheduled on the sender's calendar: temporal store unavailable"
+        ]
+    try:
+        parsed = TemporalIngest(temporal_db).parse_ics(ics, agent_id)
+    except Exception as e:  # pragma: no cover - defensive: ingest is pure parsing
+        logger.warning(
+            "sender-side invite scheduling failed",
+            extra={"agent_id": agent_id, "error": str(e)},
+        )
+        return None, [f"invite not scheduled on the sender's calendar: {e}"]
+
+    warnings = list(parsed.get("errors") or [])
+    event_ids = parsed.get("event_ids") or []
+    if not event_ids:
+        warnings.append(
+            "invite not scheduled on the sender's calendar: no VEVENT with a DTSTART"
+        )
+    if not event_ids:
+        return None, warnings
+    full_id = event_ids[0]
+    return (full_id.split(":", 1)[1] if ":" in full_id else full_id), warnings
+
+
 async def _handle_send_email(
     arguments: dict, config, rate_limiter: RateLimiter, redis_client,
     account=None, account_store: AccountStore | None = None,
+    temporal_db: TemporalDB | None = None,
 ) -> list[TextContent]:
     """Handle send_email tool call (Phase 1).
 
@@ -831,15 +891,30 @@ async def _handle_send_email(
         extra={"agent_id": agent_id, "to": to, "message_id": message_id},
     )
 
-    return [TextContent(
-        type="text",
-        text=json.dumps({
-            "sent": True,
-            "message_id": message_id,
-            "rate_limit_remaining": remaining,
-            "rate_limit_reset_seconds": reset_seconds,
-        }),
-    )]
+    payload = {
+        "sent": True,
+        "message_id": message_id,
+        "rate_limit_remaining": remaining,
+        "rate_limit_reset_seconds": reset_seconds,
+    }
+
+    # Finding A (slice 1): an `ics` invite is also scheduled on the SENDER's
+    # calendar, and its id is returned so the sender can verify and cancel it.
+    # Ordering is deliberate — the event is written only AFTER the SMTP send
+    # succeeded, so a returned `event_id` always corresponds to an invite that
+    # actually went out (a send failure or an approval-queued invite leaves the
+    # calendar untouched — see the approval note in the PR).
+    # Without `ics` the key is omitted entirely (not null), keeping the
+    # plain-text response byte-for-byte what it was before this slice.
+    if ics:
+        event_id, event_warnings = _schedule_sender_side_invite(
+            ics, agent_id, temporal_db
+        )
+        payload["event_id"] = event_id
+        if event_warnings:
+            payload["event_warnings"] = event_warnings
+
+    return [TextContent(type="text", text=json.dumps(payload))]
 
 
 async def run_mcp_server():

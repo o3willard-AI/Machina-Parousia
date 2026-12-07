@@ -288,7 +288,9 @@ These are attached to the response as `exports.ics`, `exports.google`, and `expo
 When an email arrives with a `.ics` attachment (meeting invite), the temporal ingest pipeline automatically:
 1. Parses the `.ics` file
 2. Extracts event details (title, time, attendees, recurrence)
-3. Creates a tentative event in the agent's temporal DB
+3. Creates a confirmed event in the agent's temporal DB
 4. Tags it with `source: ics_import`
 
 The agent sees these in `get_temporal_context` with the source annotation. No manual event creation needed for calendar invites.
+
+**Sending an invite schedules it for the sender too.** `send_email` with an `ics` payload runs the same VEVENT through this ingest path against the sending identity — same parse, same `source: ics_import` marker, same UID idempotency (re-sending an invite whose UID is unchanged resolves to the event that already exists instead of double-booking) — and returns the event's `event_id`, which `cancel_event` accepts to withdraw the sender's own copy. Without `ics` the response carries no `event_id`. The sender-side event is written only after the email is accepted for delivery, so an `event_id` always refers to an invite that actually went out; if the payload contains no schedulable VEVENT (no `DTSTART`), `event_id` is `null` and `event_warnings` states why.
