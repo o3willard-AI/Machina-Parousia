@@ -200,11 +200,16 @@ class TemporalToolHandlers:
         if conflicts:
             result["consideration"] = f"You have {len(conflicts)} scheduling conflict(s). Review before planning."
         else:
-            upcoming = self.db.get_events(agent_id, status="confirmed", limit=10)
-            now = datetime.now(timezone.utc)
-            soon = [e for e in upcoming if e.get("start_time", "") > now.isoformat()]
-            if soon:
-                result["consideration"] = f"You have {len(soon)} upcoming event(s). Temporal context loaded."
+            # Finding A (slice 2): the count must describe what THIS mode
+            # renders. It used to count every confirmed future event with no
+            # window at all, so an event outside every mode window (a
+            # far-future invite, say) drove "N upcoming event(s)" while
+            # appearing in no section — a count with no event behind it and no
+            # id the operator could act on. Window and selection now both come
+            # from the serializer, the same source the DSL sections use.
+            upcoming = self.serializer.upcoming_count(agent_id, mode)
+            if upcoming:
+                result["consideration"] = f"You have {upcoming} upcoming event(s). Temporal context loaded."
         return result
 
     # ── schedule_event ─────────────────────────────────

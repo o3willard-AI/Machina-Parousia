@@ -76,15 +76,26 @@ def _past_window(events: list[dict], now: datetime, past_days: int) -> str:
     return "\n".join(lines)
 
 
+def _in_planned_window(event: dict, now: datetime, future_days: int) -> bool:
+    """The #PLANNED_WINDOW predicate: the SINGLE definition of "renders as
+    upcoming" for a mode.
+
+    Both the DSL section and the consideration count filter through this, so the
+    count cannot drift from what the operator actually sees. An event outside
+    the mode's window renders nowhere, and therefore must not be counted
+    anywhere.
+    """
+    start = _parse_dt(event.get("start_time", ""))
+    return (
+        event["status"] == "confirmed"
+        and start >= now
+        and start <= now + timedelta(days=future_days)
+    )
+
+
 def _planned_window(events: list[dict], now: datetime, future_days: int) -> str:
     """Generate the #PLANNED_WINDOW section."""
-    end_range = now + timedelta(days=future_days)
-    future_events = [
-        e for e in events
-        if e["status"] == "confirmed"
-        and _parse_dt(e.get("start_time", "")) >= now
-        and _parse_dt(e.get("start_time", "")) <= end_range
-    ]
+    future_events = [e for e in events if _in_planned_window(e, now, future_days)]
     if not future_events:
         return ""
 
@@ -155,20 +166,28 @@ class TemporalSerializer:
     def __init__(self, db: TemporalDB):
         self.db = db
 
+    def _window_context(self, agent_id: str, mode: str):
+        """The ONE definition of a mode's window: its bounds and its fetch.
+
+        ``mode`` must already be normalized. `to_dsl` renders its sections from
+        this and `upcoming_count` counts from it, so the consideration hint can
+        never disagree with the DSL about which events the window contains.
+        """
+        past_days, future_days, include_journal = MODE_CONFIGS[mode]
+        now = datetime.now(timezone.utc)
+        events = self.db.get_events(
+            agent_id,
+            start_range=(now - timedelta(days=past_days)).isoformat(),
+            end_range=(now + timedelta(days=future_days)).isoformat(),
+            limit=200,
+        )
+        return now, past_days, future_days, include_journal, events
+
     def to_dsl(self, agent_id: str, mode: Optional[str] = None) -> str:
         """Generate the temporal DSL string for an agent."""
         mode = _default_mode(mode)
-        past_days, future_days, include_journal = MODE_CONFIGS[mode]
-
-        now = datetime.now(timezone.utc)
-        start_range = (now - timedelta(days=past_days)).isoformat()
-        end_range = (now + timedelta(days=future_days)).isoformat()
-
-        events = self.db.get_events(
-            agent_id,
-            start_range=start_range,
-            end_range=end_range,
-            limit=200,
+        now, past_days, future_days, include_journal, events = self._window_context(
+            agent_id, mode
         )
 
         sections = [_now_header(now)]
@@ -192,6 +211,28 @@ class TemporalSerializer:
                 sections.append(j)
 
         return "\n".join(sections)
+
+    def upcoming_count(self, agent_id: str, mode: Optional[str] = None) -> int:
+        """How many events the active mode renders as upcoming (#PLANNED_WINDOW).
+
+        Finding A (slice 2): this is the number the ``consideration`` hint
+        reports. It is bounded by the mode's OWN window (MODE_CONFIGS
+        ``future_days``) and selects with the same predicate the section
+        renders, so "N upcoming event(s)" can never claim more events than the
+        operator can see — and every event counted carries an ``[id:...]`` the
+        operator can act on.
+
+        A mode whose window has no future part renders no #PLANNED_WINDOW at all
+        (``retrospective`` is a PAST window — its rows are completed events
+        marked *DONE, not pending work), so the count is 0 there rather than the
+        number of past rows. Reporting past rows as "upcoming" would be the same
+        defect this slice removes, one window over.
+        """
+        mode = _default_mode(mode)
+        now, _past_days, future_days, _include_journal, events = self._window_context(
+            agent_id, mode
+        )
+        return sum(1 for e in events if _in_planned_window(e, now, future_days))
 
     def measure_tokens(self, dsl: str) -> int:
         """Rough token count: characters / 4."""
