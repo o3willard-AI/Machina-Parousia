@@ -272,7 +272,7 @@ def _build_server() -> tuple[Server, AccountStore]:
                 name="send_email",
                 description=(
                     "Send an email through the Parousia agent mail system. "
-                    "Rate-limited: 100/hr per agent, 500/day domain-wide."
+                    "Rate-limited: 20/hr per account (the account's rate_limit_per_hour, default 20), 500/day domain-wide."
                 ),
                 inputSchema={
                     "type": "object",

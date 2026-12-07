@@ -48,9 +48,11 @@ def schedule_event_schema() -> dict:
     return {
         "name": "schedule_event",
         "description": (
-            "Schedule a new calendar event. Returns .ics, Google Calendar API, "
-            "and MS Graph API payloads for external sync. When auto_resolve=True "
-            "(default), automatically resolves time conflicts by moving flexible events."
+            "Schedule a new calendar event. Returns {scheduled, event_id, title, "
+            "conflicts}. When auto_resolve=True (default), automatically resolves time "
+            "conflicts by moving flexible events. Calendar export to .ics/Google/MS "
+            "Graph is a separate CLI command, not this tool — to email an invite, build "
+            "a VEVENT and pass it to send_email's ics param."
         ),
         "inputSchema": {
             "type": "object",
