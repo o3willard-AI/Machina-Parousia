@@ -274,7 +274,10 @@ def _build_server() -> tuple[Server, AccountStore]:
                 description=(
                     "Send an email through the Parousia agent mail system. "
                     "Rate-limited: 20/hr per account (the account's rate_limit_per_hour, default 20), 500/day domain-wide. Rich content: pass `html_body` for an HTML alternative "
-                    "(sanitised) alongside the required plain-text `body`."
+                    "(sanitised) alongside the required plain-text `body`. "
+                    "Returns `message_id`: the RFC822 Message-ID of the sent message — NOT an inbox id "
+                    "(use `id` with read_message/mark_read/archive/delete for inbox messages; outbound "
+                    "mail is not stored in the inbox, so a sent message cannot be read back by id)."
                 ),
                 inputSchema={
                     "type": "object",
@@ -301,7 +304,9 @@ def _build_server() -> tuple[Server, AccountStore]:
                                 "this payload."
                                 " The same VEVENT is also scheduled on "
                                 "the SENDER's own calendar and its event_id "
-                                "is returned alongside message_id (pass it to "
+                                "is returned alongside message_id (the RFC822 " \
+                                "Message-ID of the sent message — NOT an inbox id; " \
+                                "outbound mail is not stored in the inbox. Pass event_id "
                                 "cancel_event to withdraw your own copy of the "
                                 "invite). Without `ics` there is no event_id."
                             ),
@@ -377,12 +382,12 @@ def _build_server() -> tuple[Server, AccountStore]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "message_id": {
+                    "id": {
                         "type": "string",
-                        "description": "Message ID from check_inbox",
+                        "description": "Inbox message ID (the \"id\" field from check_inbox)",
                     },
                 },
-                "required": ["message_id"],
+                "required": ["id"],
             },
         ))
         # MP-6 (part A): wait_for_email — couple the browser to the inbox
@@ -426,17 +431,17 @@ def _build_server() -> tuple[Server, AccountStore]:
             # delete stays single-message only (batching a destructive op
             # is deliberately out of scope).
             _props: dict[str, Any] = {
-                "message_id": {
+                "id": {
                     "type": "string",
-                    "description": "Message ID from check_inbox",
+                    "description": "Inbox message ID (the \"id\" field from check_inbox)",
                 },
             }
-            _required = ["message_id"]
+            _required = ["id"]
             if _triage_name in ("mark_read", "archive"):
                 _props["message_ids"] = {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Bulk: message IDs to triage in one call (alternative to message_id)",
+                    "description": "Bulk: message IDs to triage in one call (alternative to id)",
                 }
                 _required = []
             tools.append(Tool(
@@ -541,9 +546,9 @@ def _build_server() -> tuple[Server, AccountStore]:
 
         # ── MP-1 (Fix 2): read_message ────────
         if name == "read_message":
-            message_id = arguments.get("message_id")
+            message_id = arguments.get("id")
             if not message_id:
-                result_dict = {"error": "message_id is required"}
+                result_dict = {"error": "id is required"}
             else:
                 msg = inbox_store.get_message(message_id)
                 if msg is None:
@@ -581,7 +586,7 @@ def _build_server() -> tuple[Server, AccountStore]:
         # from absent), then act. The agent_id resolution above is the
         # same SSE-account scoping check_inbox/read_message use.
         if name in ("mark_read", "archive", "delete"):
-            message_id = arguments.get("message_id")
+            message_id = arguments.get("id")
             message_ids = arguments.get("message_ids")
 
             # MP-10: bulk path — mark_read/archive accept a message_ids
@@ -594,7 +599,7 @@ def _build_server() -> tuple[Server, AccountStore]:
                 else:
                     result_dict = _triage_bulk(name, message_ids, agent_id, inbox_store)
             elif not message_id:
-                result_dict = {"error": "message_id or message_ids is required"}
+                result_dict = {"error": "id or message_ids is required"}
             else:
                 msg = inbox_store.get_message(message_id)
                 if msg is None:

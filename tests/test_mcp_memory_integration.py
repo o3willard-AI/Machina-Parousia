@@ -233,7 +233,7 @@ class TestMCPRecorderWiring:
         import asyncio
 
         dispatch, calls, _ = wired
-        result = await dispatch("read_message", {"message_id": "nope"})
+        result = await dispatch("read_message", {"id": "nope"})
         assert calls, "read_message dispatch did not reach the recorder"
         tool, a, parsed, agent = calls[-1]
         assert tool == "read_message"

@@ -381,7 +381,7 @@ async def test_read_message_returns_full_body(server_and_inbox, ricky_account):
     set_auth_context(ricky_account)
     try:
         result = await _dispatch(
-            server, "read_message", {"message_id": "msg-long"}
+            server, "read_message", {"id": "msg-long"}
         )
         assert result["id"] == "msg-long", result
         assert result["body_text"] == long_body, "full body must be returned"
@@ -403,7 +403,7 @@ async def test_read_message_not_found(server_and_inbox, ricky_account):
     set_auth_context(ricky_account)
     try:
         result = await _dispatch(
-            server, "read_message", {"message_id": "no-such-id"}
+            server, "read_message", {"id": "no-such-id"}
         )
         assert result == {"error": "message not found"}, result
     finally:
@@ -420,7 +420,7 @@ async def test_read_message_refuses_other_agents_mail(server_and_inbox, ricky_ac
     set_auth_context(ricky_account)
     try:
         result = await _dispatch(
-            server, "read_message", {"message_id": "msg-hermes-1"}
+            server, "read_message", {"id": "msg-hermes-1"}
         )
         assert result == {"error": "not your message"}, result
         assert "hermes private body" not in json.dumps(result)
@@ -438,7 +438,7 @@ async def test_read_message_fails_closed_on_sse_without_account(server_and_inbox
     token = _sse_request_ctx(server, uuid4())
     try:
         result = await _dispatch(
-            server, "read_message", {"message_id": "msg-hermes-1"}
+            server, "read_message", {"id": "msg-hermes-1"}
         )
         assert result == {"error": "no authenticated account"}, result
         assert "hermes private body" not in json.dumps(result)
@@ -458,7 +458,7 @@ async def test_read_message_requires_message_id(server_and_inbox, ricky_account)
         result = await handler(_request("read_message", {}))
         # The tool schema requires message_id, so the SDK's input validation
         # rejects the call before dispatch — an explicit, parseable error.
-        assert "message_id" in _result_text(result), result
+        assert "id" in _result_text(result), result
     finally:
         from parousia.auth.mcp_auth import _auth_context
 
