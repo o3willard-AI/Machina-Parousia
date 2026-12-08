@@ -17,6 +17,7 @@ from parousia.memory.recorder import (
     _fmt_nominate_milestone,
     _fmt_resolve_conflicts,
     _fmt_get_temporal_context,
+    _fmt_list_events,
     _fmt_browse_to,
     _fmt_interact,
     _fmt_extract_page_state,
@@ -173,6 +174,32 @@ class TestGetTemporalContextFormatter:
         assert result is None
 
 
+class TestListEventsFormatter:
+    """MP-48 (issue #48): list_events is read-only — it must record nothing.
+
+    The listing can carry up to 500 rows; if a formatter ever folded the
+    result into a fact, one listing call would push an entire calendar into
+    the memory layer.
+    """
+
+    def test_skipped_even_when_the_listing_is_full(self):
+        rows = [{"id": f"e{i}", "title": f"Event {i}", "start_time": "2027-02-01T09:00:00+00:00",
+                 "end_time": None, "status": "confirmed", "source": "manual"} for i in range(500)]
+        result = _fmt_list_events(
+            {"limit": 500},
+            {"listed": True, "count": 500, "limit": 500, "events": rows},
+            "test-agent",
+        )
+        assert result is None
+
+    def test_skipped_on_the_empty_listing(self):
+        assert _fmt_list_events({}, {"listed": True, "count": 0, "limit": 100, "events": []}, "test-agent") is None
+
+    def test_skipped_on_the_error_path(self):
+        # A refused status typo is not a memorable action either.
+        assert _fmt_list_events({"status": "comfirmed"}, {"listed": False, "error": "..."}, "test-agent") is None
+
+
 class TestBrowseToFormatter:
     def test_success(self):
         result = _fmt_browse_to(
@@ -227,11 +254,12 @@ class TestExtractPageStateFormatter:
 # ── Formatter Registry Tests ──────────────────────
 
 def test_all_formatters_registered():
-    """Verify all 11 tools have formatters."""
+    """Verify all 12 tools have formatters — read-only ones as explicit skips."""
     expected = {
         "send_email", "check_inbox",
         "schedule_event", "cancel_event", "set_timer_alarm",
         "nominate_milestone", "resolve_conflicts", "get_temporal_context",
+        "list_events",
         "browse_to", "interact", "extract_page_state",
     }
     assert set(_FACT_FORMATTERS.keys()) == expected

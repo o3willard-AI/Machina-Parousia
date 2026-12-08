@@ -286,8 +286,10 @@ class TestMCPRecorderWiring:
         )
         # MP-4: 3 email/inbox + 6 temporal + 5 spatial (dump_form added
         # after fill_credentials) = 14. MP-10c: check_egress_ip is the
-        # 6th spatial tool → 15.
-        assert len(tools) == 15
+        # 6th spatial tool → 15. MP-48: list_events is the 7th temporal
+        # tool → 16.
+        assert len(tools) == 16
+        assert "list_events" in tools
         assert "fill_credentials" in tools
         assert "dump_form" in tools
         assert "check_egress_ip" in tools
@@ -297,5 +299,5 @@ class TestMCPRecorderWiring:
         n_calls = len(calls)
         await dispatch("get_temporal_context", {})
         # Read-only tools call the recorder too (the formatter returns
-        # None and nothing is written) — wiring proven for all 12.
+        # None and nothing is written) — wiring proven for all 13.
         assert len(calls) == n_calls + 1

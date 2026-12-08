@@ -119,6 +119,17 @@ def _fmt_get_temporal_context(args: dict, result: dict, agent_id: str) -> Option
     return None
 
 
+@_register("list_events")
+def _fmt_list_events(args: dict, result: dict, agent_id: str) -> Optional[str]:
+    """Skip — read-only informational tool.
+
+    Explicitly registered rather than left out: list_events returns up to 500
+    rows, and a future fallback formatter must never fold a whole calendar
+    listing into a memory fact.
+    """
+    return None
+
+
 # ── Spatial tools ──────────────────────────────────
 
 @_register("browse_to")

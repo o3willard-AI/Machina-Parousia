@@ -31,7 +31,7 @@ How Parousia's components fit together and what happens when things happen.
                    │  ├──────────────┤
                    │  │  MCP Server  │  Stdio (spawned per-agent)
                    │  │  (stdio/SSE) │  SSE (:8081) for remote agents
-                   │  │              │  25 tools (email ×7, temp ×6, spatial ×6, totp ×4, memory ×2)
+                   │  │              │  26 tools (email ×7, temp ×7, spatial ×6, totp ×4, memory ×2)
                    │  ├──────────────┤
                    │  │  Auth        │  bcrypt API key validation
                    │  │  Middleware  │  AccountStore → tier/permissions
@@ -147,7 +147,7 @@ Every write-side tool call in `handle_call_tool()` triggers a memory record:
 
 **Circuit breaker:** 5 consecutive Mem0 failures → circuit opens for 120s. All writes are silently skipped. Tool calls never block on memory.
 
-**Skipped tools:** `get_temporal_context`, `extract_page_state` (read-only). A **failed `send_email` is still recorded** (the formatter emits a failure fact); `browse_to`/`interact` errors are skipped. Memory reads (`mem0_search`/`mem0_profile`) are never themselves recorded.
+**Skipped tools:** `get_temporal_context`, `list_events`, `extract_page_state` (read-only). A **failed `send_email` is still recorded** (the formatter emits a failure fact); `browse_to`/`interact` errors are skipped. Memory reads (`mem0_search`/`mem0_profile`) are never themselves recorded.
 
 **Key property:** If Qdrant is down, every tool call still works. The circuit breaker ensures memory failures never degrade agent functionality. Facts resume recording automatically when Qdrant recovers.
 

@@ -430,11 +430,12 @@ class TestMcpServerWiring:
         return dispatch, list_tools, calls, fake
 
     @pytest.mark.asyncio
-    async def test_both_tools_listed_count_25(self, wired):
+    async def test_both_tools_listed_count_26(self, wired):
         _, list_tools, _, _ = wired
         names = await list_tools()
         assert "mem0_search" in names and "mem0_profile" in names
-        assert len(names) == 25, names  # 23 + 2 memory read tools
+        assert "list_events" in names
+        assert len(names) == 26, names  # 24 + 2 memory read tools
         assert len(set(names)) == len(names)  # no duplicates
 
     @pytest.mark.asyncio
