@@ -20,6 +20,7 @@ Send email from an agent identity.
 | `from_agent` | ❌ | Agent ID to send from (defaults to the **authenticated account**; an authenticated caller may only send as itself) |
 | `reply_to` | ❌ | Reply-To address |
 | `ics` | ❌ | iCalendar (RFC 5545) `VEVENT` payload. When set, the email is sent as a calendar invitation: `multipart/alternative` with a `text/calendar; method=REQUEST` part and an `application/ics` attachment. ORGANIZER/ATTENDEE are derived from the sender/recipient, never agent-supplied. |
+| `html_body` | ❌ | Optional HTML body (tables, structured content). When set, the message is `multipart/alternative` carrying this as the `text/html` part **and** `body` as the `text/plain` fallback. The HTML is sanitised before send — `script`/`style`/`iframe`/`object`/`embed`/`form` subtrees, `on*` handlers and `javascript:` URLs are stripped. `body` stays required. Composes with `ics`: both alternatives and both calendar parts are sent, none dropped. |
 
 **Rate limits:** 20/hr per account (enforced — the account's `rate_limit_per_hour`, default 20; the config `per_agent_per_hour` 100 is only the fallback when no account row exists), 500/day domain-wide. Redis-backed token bucket.
 

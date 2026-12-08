@@ -55,7 +55,7 @@ Agents connect to Parousia via MCP stdio transport — each agent spawns `parous
 
 | Tool | Description |
 |------|-------------|
-| `send_email` | Send email through Parousia. Optional `ics` param sends a calendar invitation (`text/calendar; method=REQUEST` + `application/ics`, spoof-proofed). Rate-limited: 20/hr per account (enforced via the account's `rate_limit_per_hour`, default 20; the config `per_agent_per_hour` 100 is only the fallback when no account row exists), 500/day domain-wide. |
+| `send_email` | Send email through Parousia. Optional `ics` param sends a calendar invitation (`text/calendar; method=REQUEST` + `application/ics`, spoof-proofed). Optional `html_body` param sends an HTML alternative (sanitised: script/style/iframe/embed/form subtrees, `on*` handlers and `javascript:` URLs stripped) alongside the required plain-text `body`. Rate-limited: 20/hr per account (enforced via the account's `rate_limit_per_hour`, default 20; the config `per_agent_per_hour` 100 is only the fallback when no account row exists), 500/day domain-wide. |
 | `check_inbox` | List your inbox. Returns sender, subject, `body_preview` (first 200 chars), received time, read/archived flags. Supports `unread_only`, `include_archived` (default `false` — archived mail is excluded), and `limit` (default 10). |
 | `read_message` | Read one full message by ID (returns the complete body). Does **not** mark it read — reading is side-effect-free; use `mark_read` to change read state. |
 | `wait_for_email` | Poll your inbox for a message matching a subject/sender substring (within a timeout). Returns the message plus its body links — e.g. to `browse_to` a confirmation URL (double opt-in). |

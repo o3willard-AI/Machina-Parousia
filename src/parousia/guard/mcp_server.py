@@ -273,7 +273,8 @@ def _build_server() -> tuple[Server, AccountStore]:
                 name="send_email",
                 description=(
                     "Send an email through the Parousia agent mail system. "
-                    "Rate-limited: 20/hr per account (the account's rate_limit_per_hour, default 20), 500/day domain-wide."
+                    "Rate-limited: 20/hr per account (the account's rate_limit_per_hour, default 20), 500/day domain-wide. Rich content: pass `html_body` for an HTML alternative "
+                    "(sanitised) alongside the required plain-text `body`."
                 ),
                 inputSchema={
                     "type": "object",
@@ -303,6 +304,23 @@ def _build_server() -> tuple[Server, AccountStore]:
                                 "is returned alongside message_id (pass it to "
                                 "cancel_event to withdraw your own copy of the "
                                 "invite). Without `ics` there is no event_id."
+                            ),
+                        },
+                        # MP-50b (issue #50): optional HTML body. Sanitised in
+                        # email_sender immediately before it becomes a MIME part;
+                        # `body` stays REQUIRED as the plain-text fallback.
+                        "html_body": {
+                            "type": "string",
+                            "description": (
+                                "Optional HTML body (tables, structured "
+                                "content). When set, the email is sent as "
+                                "multipart/alternative carrying this as the "
+                                "text/html part AND `body` as the text/plain "
+                                "fallback for clients that cannot render HTML. "
+                                "The HTML is sanitised before send: "
+                                "script/style/iframe/object/embed/form "
+                                "subtrees, on* event handlers and javascript: "
+                                "URLs are stripped. `body` remains required."
                             ),
                         },
                     },
@@ -756,6 +774,10 @@ async def _handle_send_email(
     # builds the calendar-invite MIME (ORGANIZER/ATTENDEE derived inside
     # email_sender, never from this payload).
     ics = arguments.get("ics")
+    # MP-50b: optional HTML alternative. Sanitisation happens in
+    # email_sender.send_email (the last point before the HTML becomes a MIME
+    # part) — the handler only passes it through.
+    html_body = arguments.get("html_body")
 
     # ── Resolve agent_id ────────────────────────
     # Authenticated caller's account is the strongest signal. On stdio
@@ -877,7 +899,7 @@ async def _handle_send_email(
         message_id = _smtp_send(
             to=to, subject=subject, body=body,
             from_addr=from_addr, reply_to=reply_to,
-            ics=ics,
+            ics=ics, html_body=html_body,
         )
     except Exception as e:
         logger.error("SMTP send failed", extra={"error": str(e)})
