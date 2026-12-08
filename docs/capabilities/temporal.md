@@ -63,6 +63,77 @@ every window (a far-future invite, for example) is counted in no mode.
 
 Event IDs are short (`e3`, `j2`) — use them as-is with the `cancel_event` tool.
 
+**An event outside the active window has no id you can see.** `get_temporal_context`
+renders one window, so a far-future event (a board review eight months out, an invite
+that arrived long before its date) is in the database but appears in no section, and
+without an id it can be neither inspected nor cancelled. Use `list_events` for that.
+
+---
+
+### `list_events`
+
+List **every** event this agent owns — no time window, past and far-future alike. This is
+the introspection tool: use it to find the id of an event you know exists but cannot see
+in your temporal context, then hand that id to `cancel_event`.
+
+It is also the only way to see `cancelled` events, which `get_temporal_context` excludes.
+
+**Parameters:**
+
+| Param | Required | Description |
+|-------|----------|-------------|
+| `status` | ❌ | Keep only one status: `confirmed`, `cancelled`, `completed`. Omitted: every status, cancelled included |
+| `limit` | ❌ | Max events to return. Default `100`, capped at `500` |
+
+**Request:**
+```json
+{
+  "tool": "list_events",
+  "arguments": {
+    "status": "confirmed",
+    "limit": 50
+  }
+}
+```
+
+**Response:**
+```json
+{
+  "listed": true,
+  "count": 2,
+  "limit": 50,
+  "status_filter": "confirmed",
+  "events": [
+    {
+      "id": "e1",
+      "title": "Deploy Parousia v0.2.0",
+      "start_time": "2026-06-15T10:00:00+00:00",
+      "end_time": "2026-06-15T11:00:00+00:00",
+      "status": "confirmed",
+      "source": "manual"
+    },
+    {
+      "id": "e4",
+      "title": "Q4 board review",
+      "start_time": "2027-02-02T09:00:00+00:00",
+      "end_time": null,
+      "status": "confirmed",
+      "source": "ics_import"
+    }
+  ]
+}
+```
+
+Notes:
+
+- `id` is the **short** form (`e1`) — the same id the DSL shows and `cancel_event` accepts.
+- Events come back ordered by `start_time` **ascending**, oldest first.
+- Timers and alarms live in the same table and are listed too, with `source`/`status` as stored.
+- `limit` is clamped into `1..500`; unusable input falls back to the default rather than erroring.
+- An unknown `status` is refused (`listed: false` + `error` naming the valid values) instead of
+  returning an empty list, so a typo cannot read as "this agent has no events".
+- Read-only: a listing is never recorded as a memory fact.
+
 ---
 
 ### `schedule_event`
@@ -148,7 +219,7 @@ Soft-delete an event by its short ID.
 }
 ```
 
-Cancelled events remain in the database with `status: cancelled`. They're excluded from `get_temporal_context` output. Use short IDs — `e3` not `hermes:e3`.
+Cancelled events remain in the database with `status: cancelled`. They're excluded from `get_temporal_context` output, and `list_events` with `status: "cancelled"` is how you get them back. Use short IDs — `e3` not `hermes:e3`.
 
 ---
 

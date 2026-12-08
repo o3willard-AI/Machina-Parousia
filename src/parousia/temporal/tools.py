@@ -1,7 +1,8 @@
 """MCP tool handler implementations for temporal tools.
 
-get_temporal_context, schedule_event, cancel_event, set_timer_alarm,
-nominate_milestone — registered on the existing MCP server (port 8081).
+get_temporal_context, list_events, schedule_event, cancel_event,
+set_timer_alarm, nominate_milestone — registered on the existing MCP server
+(port 8081).
 """
 
 import json
@@ -11,9 +12,15 @@ from typing import Any, Optional
 
 from parousia.config import ParousiaConfig
 from parousia.temporal.db import TemporalDB
-from parousia.temporal.serializer import TemporalSerializer
+from parousia.temporal.serializer import TemporalSerializer, _strip_agent_id
 
 logger = logging.getLogger("parousia.temporal.tools")
+
+# list_events is a reader, so it never fails a call over a bad limit: unusable
+# input falls back to the default, and every value is clamped into range.
+DEFAULT_LIST_EVENTS_LIMIT = 100
+MAX_LIST_EVENTS_LIMIT = 500
+LISTABLE_STATUSES = ("confirmed", "cancelled", "completed")
 
 
 # ── Tool schemas ──────────────────────────────────────
@@ -42,6 +49,60 @@ def get_temporal_context_schema() -> dict:
             },
         },
     }
+
+
+def list_events_schema() -> dict:
+    return {
+        "name": "list_events",
+        "description": (
+            "List ALL of your calendar events, with no time window — including "
+            "far-future and past ones that get_temporal_context never renders. "
+            "Use this when you know an event exists but cannot see its id. Each "
+            "event comes back with its short id (e.g. 'e3'), the form "
+            "cancel_event accepts, so a row found here can be cancelled "
+            "directly. Events are ordered by start_time ascending (oldest "
+            "first). Timers and alarms live in the same table and are listed "
+            "too."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "enum": list(LISTABLE_STATUSES),
+                    "description": (
+                        "Only return events with this status. Omitted: every "
+                        "status, cancelled events included."
+                    ),
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_LIST_EVENTS_LIMIT,
+                    "default": DEFAULT_LIST_EVENTS_LIMIT,
+                    "description": (
+                        f"Maximum number of events to return. "
+                        f"Default: {DEFAULT_LIST_EVENTS_LIMIT}, "
+                        f"capped at {MAX_LIST_EVENTS_LIMIT}."
+                    ),
+                },
+            },
+        },
+    }
+
+
+def _clamp_limit(raw: Any) -> int:
+    """Coerce a client-supplied limit into [1, MAX_LIST_EVENTS_LIMIT].
+
+    Unusable input (a string, null, a dict) yields the default rather than an
+    error: this is a read-only listing, where "here is the default page" is a
+    more useful answer than a message the caller has to decode.
+    """
+    try:
+        limit = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_LIST_EVENTS_LIMIT
+    return max(1, min(limit, MAX_LIST_EVENTS_LIMIT))
 
 
 def schedule_event_schema() -> dict:
@@ -148,6 +209,7 @@ ALL_TEMPORAL_SCHEMAS = [
     set_timer_alarm_schema(),
     nominate_milestone_schema(),
     resolve_conflicts_schema(),
+    list_events_schema(),
 ]
 
 
@@ -166,6 +228,7 @@ class TemporalToolHandlers:
         """Route tool call to the correct handler and return JSON result."""
         handlers = {
             "get_temporal_context": self._handle_get_temporal_context,
+            "list_events": self._handle_list_events,
             "schedule_event": self._handle_schedule_event,
             "cancel_event": self._handle_cancel_event,
             "set_timer_alarm": self._handle_set_timer_alarm,
@@ -210,6 +273,60 @@ class TemporalToolHandlers:
             upcoming = self.serializer.upcoming_count(agent_id, mode)
             if upcoming:
                 result["consideration"] = f"You have {upcoming} upcoming event(s). Temporal context loaded."
+        return result
+
+    # ── list_events ────────────────────────────────────
+
+    def _handle_list_events(self, args: dict, agent_id: str) -> dict:
+        """List every event this agent owns — no time window at all.
+
+        get_temporal_context renders a mode window, so an event outside every
+        window (a far-future invite) is never surfaced and its id can never be
+        read: the row exists but no tool exposes it, so it can be neither
+        discovered nor cancelled. This handler reads the same table unbounded.
+
+        Ids come back in the SHORT form ('e3') — what the DSL shows and what
+        cancel_event accepts — via the serializer's own helper, so the codebase
+        keeps one definition of "short id".
+        """
+        status = args.get("status") or None
+        if status is not None and status not in LISTABLE_STATUSES:
+            # A typo ('canclled') must not come back as an empty calendar: the
+            # operator would read that as "no events". Say what was wrong.
+            return {
+                "listed": False,
+                "error": (
+                    f"Unknown status {status!r}. Valid values: "
+                    f"{', '.join(LISTABLE_STATUSES)}."
+                ),
+            }
+
+        limit = _clamp_limit(args.get("limit"))
+
+        # start_range/end_range deliberately omitted: unbounded, so past and
+        # far-future events are both returned.
+        rows = self.db.get_events(agent_id, status=status, limit=limit)
+
+        events = [
+            {
+                "id": _strip_agent_id(row["id"]),
+                "title": row["title"],
+                "start_time": row["start_time"],
+                "end_time": row["end_time"],
+                "status": row["status"],
+                "source": row["source"],
+            }
+            for row in rows
+        ]
+
+        result: dict[str, Any] = {
+            "listed": True,
+            "count": len(events),
+            "limit": limit,
+            "events": events,
+        }
+        if status:
+            result["status_filter"] = status
         return result
 
     # ── schedule_event ─────────────────────────────────

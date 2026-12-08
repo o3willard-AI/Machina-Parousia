@@ -5,6 +5,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from unittest.mock import MagicMock
 
 from parousia.config import ParousiaConfig
 from parousia.temporal.db import TemporalDB
@@ -30,7 +31,7 @@ def _t(days_from_now: int, hour: int, minute: int = 0) -> str:
 class TestTemporalToolSchemas:
     """Verify all 5 temporal tool schemas are present and valid."""
 
-    def test_all_six_schemas_present(self):
+    def test_all_seven_schemas_present(self):
         names = [s["name"] for s in ALL_TEMPORAL_SCHEMAS]
         assert "get_temporal_context" in names
         assert "schedule_event" in names
@@ -38,6 +39,22 @@ class TestTemporalToolSchemas:
         assert "set_timer_alarm" in names
         assert "nominate_milestone" in names
         assert "resolve_conflicts" in names
+        assert "list_events" in names
+
+    def test_list_events_schema_shape(self):
+        """MP-48: both filters optional, limit capped at 500 and defaulted."""
+        schema = next(s for s in ALL_TEMPORAL_SCHEMAS if s["name"] == "list_events")
+        props = schema["inputSchema"]["properties"]
+        assert set(props) == {"status", "limit"}
+        assert schema["inputSchema"].get("required", []) == []
+        assert props["status"]["enum"] == ["confirmed", "cancelled", "completed"]
+        assert props["limit"]["minimum"] == 1
+        assert props["limit"]["maximum"] == 500
+        assert props["limit"]["default"] == 100
+        # The description has to say what makes this tool different, or a
+        # reader will wonder why it exists next to get_temporal_context.
+        assert "short id" in schema["description"]
+
 
     def test_get_temporal_context_schema(self):
         schema = next(s for s in ALL_TEMPORAL_SCHEMAS if s["name"] == "get_temporal_context")
@@ -102,6 +119,19 @@ class TestTemporalToolHandlers:
         db.insert_event({"agent_id": agent_id, "title": "B", "start_time": _t(2, 11), "end_time": _t(2, 13)})
         result = json.loads(handlers.dispatch("get_temporal_context", {}, agent_id))
         assert len(result["conflicts"]) == 1
+
+    # ── list_events ────────────────────────────────────
+
+    def test_list_events_is_also_in_dispatch(self, handlers, db, agent_id):
+        """Schema list and dispatch registry are two separate edits.
+
+        Registered in ALL_TEMPORAL_SCHEMAS but missing from dispatch would
+        advertise the tool and fail every call; this drives the registry.
+        """
+        assert "list_events" in {s["name"] for s in ALL_TEMPORAL_SCHEMAS}
+        result = json.loads(handlers.dispatch("list_events", {}, agent_id))
+        assert "error" not in result, result
+        assert result["listed"] is True
 
     # ── schedule_event ─────────────────────────────────
 
@@ -693,3 +723,291 @@ class TestConsiderationWindow:
         assert serializer.upcoming_count(self.agent_id, "bogus") == serializer.upcoming_count(
             self.agent_id, "standard"
         )
+
+
+# ── MP-48 (issue #48): list_events — unbounded calendar introspection ──
+#
+# The gap this closes: get_temporal_context renders a mode window, so an event
+# outside every window has an id that no tool will ever show. These tests pin
+# the unbounded read AND the property that makes it worth having — the id it
+# returns is the id cancel_event accepts.
+
+
+class TestListEvents:
+    """list_events: no window, short ids, filters, capped limit."""
+
+    @pytest.fixture
+    def config(self):
+        return ParousiaConfig(domain="test.example.com")
+
+    @pytest.fixture
+    def db(self):
+        db = TemporalDB(db_path=":memory:")
+        db.connect()
+        db.create_tables()
+        yield db
+        db.close()
+
+    @pytest.fixture
+    def handlers(self, config, db):
+        return TemporalToolHandlers(config, db)
+
+    @pytest.fixture
+    def agent_id(self):
+        return "hermes"
+
+    # ── the window is genuinely gone ───────────────────
+
+    def test_far_future_event_is_listed_though_no_mode_renders_it(
+        self, handlers, db, agent_id
+    ):
+        """The whole point: ~8 months out, invisible in every mode, listed here."""
+        start = _t(240, 9)
+        db.insert_event({"agent_id": agent_id, "title": "Q4 board review", "start_time": start})
+
+        result = json.loads(handlers.dispatch("list_events", {}, agent_id))
+
+        assert result["listed"] is True
+        assert result["count"] == 1
+        assert [(e["id"], e["title"], e["start_time"]) for e in result["events"]] == [
+            ("e1", "Q4 board review", start)
+        ]
+        # Anti-vacuity: the event really is outside every DSL window, so the
+        # listing is what made it reachable rather than a mode that shows it.
+        for mode in ("standard", "planning", "retrospective", "full"):
+            context = json.loads(handlers.dispatch("get_temporal_context", {"mode": mode}, agent_id))["context"]
+            assert "Q4 board review" not in context, mode
+
+    def test_long_past_event_is_listed_too(self, handlers, db, agent_id):
+        """Unbounded in both directions — no start_range either."""
+        start = _t(-30, 14)
+        db.insert_event({"agent_id": agent_id, "title": "Old kickoff", "start_time": start})
+
+        result = json.loads(handlers.dispatch("list_events", {}, agent_id))
+
+        assert [e["title"] for e in result["events"]] == ["Old kickoff"]
+        context = json.loads(handlers.dispatch("get_temporal_context", {"mode": "standard"}, agent_id))["context"]
+        assert "Old kickoff" not in context
+
+    # ── the id is the one cancel_event takes ───────────
+
+    def test_short_id_is_accepted_by_cancel_event(self, handlers, db, agent_id):
+        """The family-A property: find an id here, cancel it with cancel_event."""
+        db.insert_event({"agent_id": agent_id, "title": "Far invite", "start_time": _t(240, 9)})
+
+        listed = json.loads(handlers.dispatch("list_events", {}, agent_id))
+        event_id = listed["events"][0]["id"]
+
+        assert re.fullmatch(r"e\d+", event_id), event_id
+        assert ":" not in event_id  # the DB id is 'hermes:e1'; the short form has no prefix
+
+        cancelled = json.loads(handlers.dispatch("cancel_event", {"event_id": event_id}, agent_id))
+        assert cancelled["cancelled"] is True, cancelled
+        assert cancelled["event_id"] == event_id
+
+        # The row really moved, and the id rendered here is the row's own id.
+        rows = {e["id"]: e for e in db.get_events(agent_id, limit=10)}
+        assert rows[f"{agent_id}:{event_id}"]["status"] == "cancelled"
+
+    def test_every_row_carries_id_title_times_status_source(self, handlers, db, agent_id):
+        db.insert_event({
+            "agent_id": agent_id,
+            "title": "Standup",
+            "start_time": _t(3, 9),
+            "end_time": _t(3, 9, 15),
+            "status": "confirmed",
+            "source": "ics_import",
+        })
+
+        event = json.loads(handlers.dispatch("list_events", {}, agent_id))["events"][0]
+
+        assert set(event) == {"id", "title", "start_time", "end_time", "status", "source"}
+        assert event["title"] == "Standup"
+        assert event["start_time"] == _t(3, 9)
+        assert event["end_time"] == _t(3, 9, 15)
+        assert event["status"] == "confirmed"
+        assert event["source"] == "ics_import"
+        assert event["id"] == "e1"
+
+    # ── filters ────────────────────────────────────────
+
+    def _seed_three_statuses(self, db, agent_id):
+        for title, status in (("Confirmed one", "confirmed"), ("Cancelled one", "cancelled"),
+                              ("Completed one", "completed")):
+            short = db.insert_event({"agent_id": agent_id, "title": title, "start_time": _t(5, 11)})
+            db.update_event(short, {"status": status})
+
+    @pytest.mark.parametrize("status", ["confirmed", "cancelled", "completed"])
+    def test_status_filter_narrows_to_exactly_that_status(self, handlers, db, agent_id, status):
+        self._seed_three_statuses(db, agent_id)
+
+        result = json.loads(handlers.dispatch("list_events", {"status": status}, agent_id))
+
+        assert result["status_filter"] == status
+        assert result["count"] == 1
+        assert [e["status"] for e in result["events"]] == [status]
+
+    def test_without_a_filter_cancelled_events_are_still_listed(self, handlers, db, agent_id):
+        """Unlike the DSL (which excludes them) — this is the audit/undo view."""
+        self._seed_three_statuses(db, agent_id)
+
+        result = json.loads(handlers.dispatch("list_events", {}, agent_id))
+
+        assert result["count"] == 3
+        assert {e["status"] for e in result["events"]} == {"confirmed", "cancelled", "completed"}
+        assert "status_filter" not in result
+
+    def test_unknown_status_is_refused_rather_than_reported_as_empty(
+        self, handlers, db, agent_id, monkeypatch
+    ):
+        """A typo must not look like an empty calendar."""
+        self._seed_three_statuses(db, agent_id)
+        calls = []
+        real_get_events = db.get_events
+        monkeypatch.setattr(db, "get_events", lambda *a, **kw: calls.append((a, kw)) or real_get_events(*a, **kw))
+
+        result = json.loads(handlers.dispatch("list_events", {"status": "comfirmed"}, agent_id))
+
+        assert result["listed"] is False
+        assert "comfirmed" in result["error"]
+        for valid in ("confirmed", "cancelled", "completed"):
+            assert valid in result["error"]
+        assert "events" not in result
+        assert calls == [], "an invalid status must not reach the query"
+
+    # ── limit ──────────────────────────────────────────
+
+    @staticmethod
+    def _seed_many(db, agent_id, count):
+        for i in range(count):
+            db.insert_event({
+                "agent_id": agent_id,
+                "title": f"Event {i:03d}",
+                "start_time": _t(100 + i, 8),
+            })
+
+    def test_limit_defaults_to_100(self, handlers, db, agent_id):
+        self._seed_many(db, agent_id, 120)
+
+        result = json.loads(handlers.dispatch("list_events", {}, agent_id))
+
+        assert result["limit"] == 100
+        assert result["count"] == len(result["events"]) == 100
+
+    def test_limit_is_capped_at_500(self, handlers, db, agent_id):
+        self._seed_many(db, agent_id, 505)
+
+        result = json.loads(handlers.dispatch("list_events", {"limit": 10000}, agent_id))
+
+        assert result["limit"] == 500, "the cap is a policy, not a suggestion"
+        assert result["count"] == len(result["events"]) == 500
+
+    @pytest.mark.parametrize(
+        "raw,expected",
+        [
+            (25, 25),
+            ("25", 25),      # JSON clients send numbers as strings
+            (None, 100),     # explicit null → default
+            (0, 1),          # clamped up
+            (-5, 1),         # clamped up
+            ("abc", 100),    # unusable → default, never a crash
+            (True, 1),
+            (12.9, 12),
+        ],
+    )
+    def test_limit_coercion(self, handlers, db, agent_id, raw, expected):
+        self._seed_many(db, agent_id, 3)
+
+        result = json.loads(handlers.dispatch("list_events", {"limit": raw}, agent_id))
+
+        assert result["limit"] == expected
+        assert result["count"] == min(expected, 3)
+
+    # ── ordering and scoping ───────────────────────────
+
+    def test_events_come_back_in_start_time_order(self, handlers, db, agent_id):
+        db.insert_event({"agent_id": agent_id, "title": "Third", "start_time": _t(30, 9)})
+        db.insert_event({"agent_id": agent_id, "title": "First", "start_time": _t(-10, 9)})
+        db.insert_event({"agent_id": agent_id, "title": "Second", "start_time": _t(2, 9)})
+
+        result = json.loads(handlers.dispatch("list_events", {}, agent_id))
+
+        assert [e["title"] for e in result["events"]] == ["First", "Second", "Third"]
+
+    def test_another_agents_events_are_not_listed(self, handlers, db, agent_id):
+        db.insert_event({"agent_id": "ricky", "title": "Ricky's private hold", "start_time": _t(240, 9)})
+        db.insert_event({"agent_id": agent_id, "title": "Mine", "start_time": _t(240, 10)})
+
+        result = json.loads(handlers.dispatch("list_events", {}, agent_id))
+
+        assert [e["title"] for e in result["events"]] == ["Mine"]
+        assert "Ricky's private hold" not in json.dumps(result)
+
+
+class TestListEventsThroughTheServer:
+    """The wiring only a real dispatch proves.
+
+    TestListEvents drives `handlers.dispatch` directly, so it would stay green
+    if `list_events` were dropped from the dispatch registry, or if the server
+    stopped spreading ALL_TEMPORAL_SCHEMAS into its tool list. This test calls
+    the tool through the CallToolRequest handler _build_server registered —
+    including agent scoping, which only exists on that path.
+    """
+
+    def test_list_events_is_reachable_and_scoped_to_the_calling_agent(
+        self, monkeypatch, tmp_path
+    ):
+        import asyncio
+
+        import fakeredis
+        import mcp.types as types
+
+        from parousia.guard import mcp_server as mcp_mod
+        from parousia.temporal.db import TemporalDB as RealTemporalDB
+
+        built = []
+
+        def factory(*a, **kw):
+            db = RealTemporalDB(str(tmp_path / "server-temporal.db"))
+            built.append(db)
+            return db
+
+        monkeypatch.setattr(
+            mcp_mod, "load_config", lambda: ParousiaConfig(domain="agents.test.com")
+        )
+        monkeypatch.setattr(
+            "parousia.guard.mcp_server.redis_lib.Redis", lambda **kw: fakeredis.FakeRedis()
+        )
+        monkeypatch.setattr(mcp_mod, "TemporalDB", factory)
+        monkeypatch.setattr(mcp_mod, "MemoryRecorder", MagicMock)
+
+        server, _account_store = mcp_mod._build_server()
+        assert built, "the server never built a temporal store"
+
+        db = built[0]
+        db.insert_event({"agent_id": "default", "title": "Reachable", "start_time": _t(240, 9)})
+        db.insert_event({"agent_id": "ricky", "title": "Someone else's", "start_time": _t(240, 9)})
+
+        async def run():
+            handler = server.request_handlers[types.CallToolRequest]
+            result = await handler(
+                types.CallToolRequest(
+                    params=types.CallToolRequestParams(name="list_events", arguments={"limit": 10})
+                )
+            )
+            return result.root.content[0].text
+
+        data = json.loads(asyncio.run(run()))
+
+        assert data["listed"] is True, data
+        assert [e["title"] for e in data["events"]] == ["Reachable"], data
+        assert data["events"][0]["id"] == "e1"
+
+        # The advertised tool list carries it too — an unlisted tool is
+        # uncallable in practice.
+        async def listed():
+            handler = server.request_handlers[types.ListToolsRequest]
+            result = await handler(types.ListToolsRequest())
+            return [t.name for t in result.root.tools]
+
+        assert "list_events" in asyncio.run(listed())

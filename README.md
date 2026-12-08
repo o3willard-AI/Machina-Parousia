@@ -49,7 +49,7 @@ Full provisioning walkthrough: **[docs/getting-started.md](docs/getting-started.
 
 ## MCP Tools
 
-Agents connect to Parousia via MCP stdio transport — each agent spawns `parousia-guard serve --mcp` as a subprocess. All **25 tools** are available through a single MCP session, including the memory read tools (`mem0_search` / `mem0_profile` — recall your own recorded facts; recording itself still happens in the background).
+Agents connect to Parousia via MCP stdio transport — each agent spawns `parousia-guard serve --mcp` as a subprocess. All **26 tools** are available through a single MCP session, including the memory read tools (`mem0_search` / `mem0_profile` — recall your own recorded facts; recording itself still happens in the background).
 
 ### 📧 Email
 
@@ -75,6 +75,7 @@ Triage tools are **account-scoped**: they only ever touch messages stored for th
 | `set_timer_alarm` | Set a countdown timer or absolute alarm. |
 | `nominate_milestone` | Record research, decision, or shipped milestones in the temporal journal. |
 | `resolve_conflicts` | Batch-detect and auto-resolve scheduling overlaps. Never moves `flexibility=none` events. |
+| `list_events` | List every event with no time window — including far-future ones `get_temporal_context` never renders — with the short ids `cancel_event` accepts. Optional `status` filter; `limit` default 100, cap 500. |
 
 ### 🌐 Spatial
 
