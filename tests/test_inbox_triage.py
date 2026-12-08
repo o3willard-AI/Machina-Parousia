@@ -201,20 +201,20 @@ class TestTriageOwnMessage:
     def test_mark_read_marks_the_store_row(self, as_ricky):
         server, inbox, _config = as_ricky
         assert inbox.get_message("msg-ricky-1").read is False  # pre-condition
-        result = _dispatch(server, "mark_read", {"message_id": "msg-ricky-1"})
+        result = _dispatch(server, "mark_read", {"id": "msg-ricky-1"})
         assert result == {"marked": True}, result
         assert inbox.get_message("msg-ricky-1").read is True  # row changed
 
     def test_archive_archives_the_store_row(self, as_ricky):
         server, inbox, _config = as_ricky
         assert inbox.get_message("msg-ricky-1").archived is False
-        result = _dispatch(server, "archive", {"message_id": "msg-ricky-1"})
+        result = _dispatch(server, "archive", {"id": "msg-ricky-1"})
         assert result == {"archived": True}, result
         assert inbox.get_message("msg-ricky-1").archived is True
 
     def test_delete_deletes_the_store_row(self, as_ricky):
         server, inbox, _config = as_ricky
-        result = _dispatch(server, "delete", {"message_id": "msg-ricky-1"})
+        result = _dispatch(server, "delete", {"id": "msg-ricky-1"})
         assert result == {"deleted": True}, result
         assert inbox.get_message("msg-ricky-1") is None  # row disappeared
 
@@ -224,8 +224,8 @@ class TestTriageOwnMessage:
         nothing to change... the store still reports True: the row EXISTS
         and the UPDATE matches it). Verified against the real store."""
         server, inbox, _config = as_ricky
-        _dispatch(server, "mark_read", {"message_id": "msg-ricky-1"})
-        second = _dispatch(server, "mark_read", {"message_id": "msg-ricky-1"})
+        _dispatch(server, "mark_read", {"id": "msg-ricky-1"})
+        second = _dispatch(server, "mark_read", {"id": "msg-ricky-1"})
         assert second == {"marked": True}
         assert inbox.get_message("msg-ricky-1").read is True
 
@@ -236,21 +236,21 @@ class TestTriageOwnMessage:
 class TestTriageCrossAgentRefused:
     def test_mark_read_refuses_other_agents_message(self, as_ricky):
         server, inbox, _config = as_ricky
-        result = _dispatch(server, "mark_read", {"message_id": "msg-hermes-1"})
+        result = _dispatch(server, "mark_read", {"id": "msg-hermes-1"})
         assert result == {"error": "not your message"}, result
         # hermes' row is untouched.
         assert inbox.get_message("msg-hermes-1").read is False
 
     def test_archive_refuses_other_agents_message(self, as_ricky):
         server, inbox, _config = as_ricky
-        result = _dispatch(server, "archive", {"message_id": "msg-hermes-1"})
+        result = _dispatch(server, "archive", {"id": "msg-hermes-1"})
         assert result == {"error": "not your message"}, result
         assert inbox.get_message("msg-hermes-1").archived is False
 
     def test_delete_refuses_other_agents_message(self, as_ricky):
         """The dangerous one: delete must never remove another agent's row."""
         server, inbox, _config = as_ricky
-        result = _dispatch(server, "delete", {"message_id": "msg-hermes-1"})
+        result = _dispatch(server, "delete", {"id": "msg-hermes-1"})
         assert result == {"error": "not your message"}, result
         assert inbox.get_message("msg-hermes-1") is not None  # row still there
 
@@ -266,7 +266,7 @@ class TestTriageNotFound:
     ])
     def test_missing_id_is_clean_not_found(self, as_ricky, tool, key):
         server, _inbox, _config = as_ricky
-        result = _dispatch(server, tool, {"message_id": "no-such-id"})
+        result = _dispatch(server, tool, {"id": "no-such-id"})
         assert result == {"error": "message not found"}, result
         assert key not in result  # never a spoofed success
 
@@ -277,7 +277,7 @@ class TestTriageNotFound:
         never a silent success)."""
         server, _inbox, _config = as_ricky
         raw = _dispatch_raw(server, tool, {})
-        assert "message_id" in raw, raw
+        assert "id" in raw, raw
 
 
 # ── Registry: the three tools are listed ─────────────────────────
@@ -309,12 +309,12 @@ class TestRegistry:
 
         schemas = asyncio.run(run())
         # delete stays single-message: message_id is required.
-        assert schemas["delete"]["required"] == ["message_id"]
+        assert schemas["delete"]["required"] == ["id"]
         # mark_read / archive accept message_id OR a bulk message_ids array;
         # neither is required at the schema layer — dispatch validates.
         for tool in ("mark_read", "archive"):
             assert schemas[tool]["required"] == [], tool
-            assert set(schemas[tool]["properties"]) == {"message_id", "message_ids"}, tool
+            assert set(schemas[tool]["properties"]) == {"id", "message_ids"}, tool
 
 
 # ── MP-10: bulk mark_read / archive (message_ids array) ───────────
@@ -367,7 +367,7 @@ class TestTriageBulk:
         naming message_id — never a 500, never a silent delete)."""
         server, inbox, _config = as_ricky
         raw = _dispatch_raw(server, "delete", {"message_ids": ["msg-ricky-1"]})
-        assert "message_id" in raw, raw
+        assert "id" in raw, raw
         assert inbox.get_message("msg-ricky-1") is not None
 
     def test_delete_with_both_ids_refuses_bulk(self, as_ricky):
@@ -375,7 +375,7 @@ class TestTriageBulk:
         dispatch refuses the bulk (and does not delete)."""
         server, inbox, _config = as_ricky
         result = _dispatch(
-            server, "delete", {"message_id": "msg-ricky-1", "message_ids": ["msg-ricky-1"]}
+            server, "delete", {"id": "msg-ricky-1", "message_ids": ["msg-ricky-1"]}
         )
         assert result == {"error": "message_ids is not supported for delete"}, result
         assert inbox.get_message("msg-ricky-1") is not None

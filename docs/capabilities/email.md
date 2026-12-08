@@ -45,6 +45,12 @@ Send email from an agent identity.
 }
 ```
 
+`message_id` here is the **RFC822 Message-ID** of the sent message (a
+header such as `<20260611abc123@yourdomain.com>`), **not** an inbox id.
+Outbound mail is not stored in the inbox, so a sent message cannot be
+read back with `read_message` — for inbox messages use the `id` field
+that `check_inbox` returns (see `read_message` below).
+
 **Errors:**
 ```json
 {
@@ -131,13 +137,13 @@ Read a single message by its ID. Does **not** mark it read — reading is side-e
 
 | Param | Required | Description |
 |-------|----------|-------------|
-| `message_id` | ✅ | Message ID from `check_inbox` |
+| `id` | ✅ | Inbox message ID (the `id` field from `check_inbox`) |
 
 **Request:**
 ```json
 {
   "tool": "read_message",
-  "arguments": { "message_id": "msg_abc123" }
+  "arguments": { "id": "msg_abc123" }
 }
 ```
 
@@ -192,13 +198,13 @@ Triage your own messages by ID. Each is **account-scoped**: the message must be 
 | `archive` | `{"archived": true}` | Marks the message archived |
 | `delete` | `{"deleted": true}` | Permanently removes the message |
 
-`mark_read` and `archive` also accept a bulk **`message_ids`** array (alternative to `message_id`) so a watcher can triage a batch in one round trip — the result is a count (`{"marked": 3, "count": 3}`). The whole batch is refused if any id is foreign or missing (fail-closed: nothing is changed). `delete` stays single-message only.
+`mark_read` and `archive` also accept a bulk **`message_ids`** array (alternative to `id`) so a watcher can triage a batch in one round trip — the result is a count (`{"marked": 3, "count": 3}`). The whole batch is refused if any id is foreign or missing (fail-closed: nothing is changed). `delete` stays single-message only.
 
 **Request:**
 ```json
 {
   "tool": "delete",
-  "arguments": { "message_id": "msg_abc123" }
+  "arguments": { "id": "msg_abc123" }
 }
 ```
 
