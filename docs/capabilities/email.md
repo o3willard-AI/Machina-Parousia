@@ -19,7 +19,7 @@ Send email from an agent identity.
 | `body` | ✅ | Plain-text email body |
 | `from_agent` | ❌ | Agent ID to send from (defaults to the **authenticated account**; an authenticated caller may only send as itself) |
 | `reply_to` | ❌ | Reply-To address |
-| `ics` | ❌ | iCalendar (RFC 5545) `VEVENT` payload. When set, the email is sent as a calendar invitation: `multipart/alternative` with a `text/calendar; method=REQUEST` part and an `application/ics` attachment. ORGANIZER/ATTENDEE are derived from the sender/recipient, never agent-supplied. |
+| `ics` | ❌ | iCalendar (RFC 5545) `VEVENT` payload. When set, the email is sent as a calendar invitation: `multipart/alternative` with a `text/calendar; method=REQUEST` part and an `application/ics` attachment. ORGANIZER/ATTENDEE are derived from the sender/recipient, never agent-supplied. The same VEVENT is also scheduled on the **sender's** own calendar, and its `event_id` (short form — pass it to `cancel_event` to withdraw your own copy) is returned alongside `message_id`. |
 | `html_body` | ❌ | Optional HTML body (tables, structured content). When set, the message is `multipart/alternative` carrying this as the `text/html` part **and** `body` as the `text/plain` fallback. The HTML is sanitised before send — `script`/`style`/`iframe`/`object`/`embed`/`form` subtrees, `on*` handlers and `javascript:` URLs are stripped. `body` stays required. Composes with `ics`: both alternatives and both calendar parts are sent, none dropped. |
 
 **Rate limits:** 20/hr per account (enforced — the account's `rate_limit_per_hour`, default 20; the config `per_agent_per_hour` 100 is only the fallback when no account row exists), 500/day domain-wide. Redis-backed token bucket.
@@ -148,6 +148,8 @@ Read a single message by its ID. Does **not** mark it read — reading is side-e
 ```
 
 **Response:** the full stored message — `id, sender, recipient, subject, body_text, body_html, received_at, read, archived`. **Attachments are not retrievable** — `read_message` returns body text/HTML only; there is no attachment-fetch tool yet (tracked as FR-2).
+
+**HTML-only inbound mail is handled.** A message whose only body part is `text/html` (a typical confirmation mail) is stored with `body_html` populated and a `body_text` derived from the HTML (tag-stripped) — so confirmation/verification links inside are recoverable and the double opt-in completes.
 
 ---
 

@@ -13,13 +13,13 @@ Parousia is a single self-hosted server that gives every agent under your domain
 | Capability | What it provides |
 |-----------|-----------------|
 | **📧 Email** | Every agent gets `agent@yourdomain.com`. Send, read, triage, and wait for mail through MCP tools. Push-based ingest — no polling, no IMAP, no mailboxes. |
-| **🕐 Temporal** | Agents maintain a calendar, schedule events, set timers, and keep a research journal. Token-lean DSL output so calendar context costs minimal tokens. Auto-resolves scheduling conflicts. Exports to iCal/Google/MS Graph. |
+| **🕐 Temporal** | Agents maintain a calendar, schedule events, set timers, and keep a research journal. Token-lean DSL output so calendar context costs minimal tokens. Auto-resolves scheduling conflicts. Calendar export to .ics/Google/MS Graph via the `temporal export` CLI. |
 | **🌐 Spatial** | Agents browse the web through persistent per-agent Chromium profiles. Returns SDOM (Structured DOM) — compressed, element-ID-addressable, interaction-ready. Click, type, scroll, select, hover — 8 action types. Includes secure credential fills and form introspection. |
 | **🧠 Memory** | Automatic, cross-domain semantic memory: every recorded tool call is stored as a natural-language fact in a local Qdrant vector DB. Searchable per-agent; no external API calls. |
 
 All four share the same MCP server, the same config file, and the same deployment. Each is an independent capability — you can use email without spatial, temporal without email — but they're designed to interoperate (email triggers calendar events, browse sessions feed into memory).
 
-> **Version:** v0.5.0 · **Tests:** 716 passing · **License:** MIT
+> **Version:** v0.5.0 · **Tests:** 867 passing · **License:** MIT
 
 Every agent account is bound at onboarding to a named human sponsor, so Parousia records a declared **Registered Accountable Entity (RAE) at L0 (declared, unverified)** with actions attributable to that human rather than only to the agent — see the [RAE specification](https://github.com/o3willard-AI/RAE) and [docs/accountability.md](docs/accountability.md).
 
@@ -55,7 +55,7 @@ Agents connect to Parousia via MCP stdio transport — each agent spawns `parous
 
 | Tool | Description |
 |------|-------------|
-| `send_email` | Send email through Parousia. Optional `ics` param sends a calendar invitation (`text/calendar; method=REQUEST` + `application/ics`, spoof-proofed). Optional `html_body` param sends an HTML alternative (sanitised: script/style/iframe/embed/form subtrees, `on*` handlers and `javascript:` URLs stripped) alongside the required plain-text `body`. Rate-limited: 20/hr per account (enforced via the account's `rate_limit_per_hour`, default 20; the config `per_agent_per_hour` 100 is only the fallback when no account row exists), 500/day domain-wide. |
+| `send_email` | Send email through Parousia. Optional `ics` param sends a calendar invitation (`text/calendar; method=REQUEST` + `application/ics`, spoof-proofed; also schedules the event on the sender's calendar and returns its `event_id`). Optional `html_body` param sends an HTML alternative (sanitised: script/style/iframe/embed/form subtrees, `on*` handlers and `javascript:` URLs stripped) alongside the required plain-text `body`. Rate-limited: 20/hr per account (enforced via the account's `rate_limit_per_hour`, default 20; the config `per_agent_per_hour` 100 is only the fallback when no account row exists), 500/day domain-wide. |
 | `check_inbox` | List your inbox. Returns sender, subject, `body_preview` (first 200 chars), received time, read/archived flags. Supports `unread_only`, `include_archived` (default `false` — archived mail is excluded), and `limit` (default 10). |
 | `read_message` | Read one full message by ID (returns the complete body). Does **not** mark it read — reading is side-effect-free; use `mark_read` to change read state. |
 | `wait_for_email` | Poll your inbox for a message matching a subject/sender substring (within a timeout). Returns the message plus its body links — e.g. to `browse_to` a confirmation URL (double opt-in). |
@@ -70,7 +70,8 @@ Triage tools are **account-scoped**: they only ever touch messages stored for th
 | Tool | Description |
 |------|-------------|
 | `get_temporal_context` | Return calendar in token-lean DSL. 4 modes: `standard` (past 24h + next 3d), `planning` (next 14d), `retrospective` (past 7d), `full` (30d). Includes conflict detection and consideration hints. |
-| `schedule_event` | Create calendar event. Auto-resolves time conflicts by default. Supports flexibility levels (`high`/`low`/`none`). Returns iCal, Google Calendar, and MS Graph export payloads. |
+| `list_events` | List every calendar event with no time window — far-future and past included — returning short ids (`e3`) that `cancel_event` accepts. Optional `status` filter. |
+| `schedule_event` | Create calendar event. Auto-resolves time conflicts by default. Supports flexibility levels (`high`/`low`/`none`). Returns `{scheduled, event_id, title, conflicts}`. |
 | `cancel_event` | Soft-delete an event by short ID (e.g., `e3`). |
 | `set_timer_alarm` | Set a countdown timer or absolute alarm. |
 | `nominate_milestone` | Record research, decision, or shipped milestones in the temporal journal. |
@@ -184,7 +185,7 @@ Full component interactions and request lifecycle: **[docs/architecture.md](docs
 | [CLI Reference](docs/cli.md) | Every `parousia-guard` command and flag (verified against `--help`), plus the REST `/admin` endpoints and `PAROUSIA_ADMIN_KEY` |
 | [Onboarding](ONBOARDING.md) | How an agent (or its sponsor) creates an account and connects via MCP |
 | [Email Guide](docs/capabilities/email.md) | All 7 email tools with request/response examples |
-| [Temporal Guide](docs/capabilities/temporal.md) | All 6 temporal tools, DSL format reference, conflict resolution rules |
+| [Temporal Guide](docs/capabilities/temporal.md) | All 7 temporal tools, DSL format reference, conflict resolution rules |
 | [Spatial Guide](docs/capabilities/spatial.md) | All 6 spatial tools, SDOM format reference, credential store, browser pool internals |
 | [Memory Guide](docs/capabilities/memory.md) | The automatic memory layer, fact formatters, circuit breaker, querying |
 | [TOTP Guide](docs/capabilities/totp.md) | The 4 TOTP/2FA tools, encrypted secret vault, account scoping |

@@ -138,7 +138,7 @@ Notes:
 
 ### `schedule_event`
 
-Create a calendar event. Returns export payloads for iCal, Google Calendar, and Microsoft Graph.
+Create a calendar event. Returns `{scheduled, event_id, title, conflicts}` (plus `resolution` when auto-resolve moves events). Calendar export to .ics/Google/MS Graph is a separate CLI command (`temporal export`), not this tool — to email an invite, build a VEVENT and pass it to `send_email`'s `ics` param.
 
 **Parameters:**
 
@@ -193,6 +193,39 @@ Create a calendar event. Returns export payloads for iCal, Google Calendar, and 
   }
 }
 ```
+
+### `list_events`
+
+List **every** event the agent owns — no time window. `get_temporal_context` renders
+only the active mode's window, so a far-future or long-past event is invisible there;
+`list_events` reads the same table unbounded, so nothing is ever undiscoverable.
+
+**Parameters:**
+
+| Param | Required | Description |
+|-------|----------|-------------|
+| `status` | ❌ | Filter by `confirmed` / `cancelled` / `completed`. Omitted: every status. |
+| `limit` | ❌ | Max events to return. Default 100, capped at 500. |
+
+**Response:**
+
+```json
+{
+  "listed": true,
+  "count": 2,
+  "limit": 100,
+  "events": [
+    {"id": "e10", "title": "Board review", "start_time": "2027-04-20T15:00:00+00:00",
+     "end_time": "2027-04-20T16:00:00+00:00", "status": "confirmed", "source": "ics_import"},
+    {"id": "e3", "title": "Deploy Parousia v0.2.0", "start_time": "2026-06-11T15:00:00Z",
+     "end_time": null, "status": "confirmed", "source": "manual"}
+  ]
+}
+```
+
+Events come back with their **short id** (`e10`, not `hermes:e10`) — the exact form
+`cancel_event` accepts, so a row found here can be cancelled directly. An unknown
+`status` returns an error (not an empty list), so a typo can't masquerade as "no events".
 
 ---
 
@@ -348,15 +381,17 @@ The moved event slides to the slot immediately after the blocker ends, with forw
 
 ---
 
-## Export formats
+## Calendar export
 
-Every `schedule_event` call also generates export payloads in three formats:
+Calendar export is **not part of the MCP tools** — it is a separate CLI command:
 
-- **iCal (.ics)** — for Apple Calendar, Thunderbird, etc.
-- **Google Calendar API JSON** — for programmatic Google Calendar integration
-- **Microsoft Graph API JSON** — for Outlook/Exchange integration
+```
+parousia-guard temporal export --format ics --event-id e3 --output invite.ics
+```
 
-These are attached to the response as `exports.ics`, `exports.google`, and `exports.msgraph`. Use them to sync agent calendars to external systems.
+(`parousia-guard temporal export --help` for the full options; `--format` choices:
+`ics`, `google`, `msgraph`.) To email an invite to someone, build the VEVENT and pass it to
+`send_email`'s `ics` param — do not use the CLI for that.
 
 ---
 
