@@ -112,6 +112,80 @@ def _ingest_calendar(raw_mime: str, agent_id: str) -> dict:
     return result
 
 
+def _extract_html(raw_mime: str) -> str | None:
+    """Return the decoded payload of the first `text/html` part in an inbound
+    RFC 822 message, or None when there is none.
+
+    Same pattern as `_ingest_calendar`, one MIME type over: walk the message
+    for a `text/html` part. Never raises — a parse failure yields None (the
+    message still stores its text body; HTML is enrichment, not a gate).
+    """
+    if not raw_mime:
+        return None
+    try:
+        import email
+        from email import policy as _email_policy
+
+        msg = email.message_from_string(raw_mime, policy=_email_policy.default)
+        for part in msg.walk():
+            if part.get_content_type() == "text/html":
+                payload_bytes = part.get_payload(decode=True)
+                if payload_bytes:
+                    return payload_bytes.decode("utf-8", errors="replace")
+    except Exception as e:  # noqa: BLE001 — ingest must stay resilient
+        logger.warning("html body extraction failed", extra={"error": str(e)})
+    return None
+
+
+class _TextExtractor:
+    """Collect the text nodes of an HTML document (stdlib html.parser)."""
+
+    def __init__(self) -> None:
+        from html.parser import HTMLParser
+
+        class _Parser(HTMLParser):
+            _skip = ("script", "style", "noscript")
+
+            def __init__(self):
+                super().__init__(convert_charrefs=True)
+                self.parts: list[str] = []
+                self._depth = 0
+
+            def handle_starttag(self, tag, attrs):
+                if tag in self._skip:
+                    self._depth += 1
+                elif tag in ("br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"):
+                    self.parts.append("\n")
+
+            def handle_endtag(self, tag):
+                if tag in self._skip and self._depth:
+                    self._depth -= 1
+
+            def handle_data(self, data):
+                if not self._depth:
+                    self.parts.append(data)
+
+        self._parser = _Parser()
+
+    def extract(self, html_text: str) -> str:
+        self._parser.feed(html_text)
+        text = "".join(self._parser.parts)
+        # Collapse the runs of blank lines tag boundaries leave behind.
+        lines = [ln.strip() for ln in text.splitlines()]
+        kept: list[str] = []
+        for ln in lines:
+            if ln or (kept and kept[-1]):
+                kept.append(ln)
+        return "\n".join(kept).strip()
+
+
+def _html_to_text(html_text: str) -> str:
+    """Derive readable text from an HTML body: tag-stripped, script/style
+    bodies dropped, whitespace normalized. Used only when the message has
+    no text/plain part of its own."""
+    return _TextExtractor().extract(html_text)
+
+
 @app.get("/health")
 async def health():
     """Health check — returns server and Redis status."""
@@ -159,6 +233,21 @@ async def ingest(request: IngestRequest):
 
     task_id = str(uuid.uuid4())[:12]
 
+    # HTML enrichment: pull any text/html part out of raw_mime (same pattern
+    # as the .ics walk below). When the message has no text/plain body of
+    # its own, derive body_text by stripping the HTML — an HTML-only
+    # confirmation mail must not store an empty body and lose its links.
+    body_html = _extract_html(request.raw_mime)
+    body_text = request.body
+    if body_html is not None and not body_text:
+        try:
+            body_text = _html_to_text(body_html)
+        except Exception as e:  # noqa: BLE001 — never bounce on HTML
+            logger.warning(
+                "html-to-text derivation failed",
+                extra={"agent_id": request.agent_id, "error": str(e)},
+            )
+
     # Create inbox message
     from parousia.inbox.inbox_store import InboxMessage
     inbox_message = InboxMessage(
@@ -167,8 +256,8 @@ async def ingest(request: IngestRequest):
         sender=request.sender,
         recipient=request.recipient,
         subject=request.subject,
-        body_text=request.body,
-        body_html=None,  # We don't have HTML in the request
+        body_text=body_text,
+        body_html=body_html,
         received_at=datetime.utcnow().isoformat() + 'Z',
         read=False,
         archived=False
